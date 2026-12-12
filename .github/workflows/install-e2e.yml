@@ -1,0 +1,17 @@
+# Exercise this module's pull request in a real Patrol installation on GitHub's own Ubuntu runner: the public
+# install workflow of the `patrol` repository, pinned at the source revision, installs the base and only this module at
+# the pull request head. No secret of this repository is read, and a fork's pull request runs the same job.
+name: install-linux
+on:
+  pull_request:
+permissions:
+  contents: read
+# No concurrency group here: the called workflow owns one, and a group shared with the caller cancels this run.
+jobs:
+  install:
+    uses: patrolworks/patrol/.github/workflows/install-linux.yml@5327b8e39da74405db6c3c149acf1610ee6738af
+    with:
+      cases: tracepatrol
+      patrol_repository: patrolworks/patrol
+      patrol_ref: 5327b8e39da74405db6c3c149acf1610ee6738af
+      tracepatrol: ${{ github.event.pull_request.head.sha }}

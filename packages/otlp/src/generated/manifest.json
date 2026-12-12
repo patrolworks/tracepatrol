@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "tool": {
+    "protobufjs": "7.6.6",
+    "protobufjs-cli": "1.3.3"
+  },
+  "generator": "5fd9abbe112147ac2f2006fcb289b5fdc667cde746be87102d68e1590d23c418",
+  "protos": {
+    "proto/google/rpc/status.proto": "f5bfd262e6705c7ae73f32e0ad8ee20ce8c0a2578df8c4f76ebf76b572f295ed",
+    "proto/opentelemetry/proto/collector/logs/v1/logs_service.proto": "0252687fc8f59d139ced709d383e83678e9bd4957bdbe76077242f1c32363fa5",
+    "proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto": "2bb3c6adee5f7609c8a32c5e4b1ec57057320015e298e9cf136699a42abc24d7",
+    "proto/opentelemetry/proto/collector/trace/v1/trace_service.proto": "03c8cc4e3e101087d884392d6eda32152ad5cd696e6344f50deaa59804a75c7a",
+    "proto/opentelemetry/proto/common/v1/common.proto": "0429795169e29089cc53490b541a0ae89fa7c80492ac58ed2b3c4171cce4ecee",
+    "proto/opentelemetry/proto/logs/v1/logs.proto": "0c9d0c45eea723d38ef28ee13135ff61c037387f41cacc476ccac3485d6c138a",
+    "proto/opentelemetry/proto/metrics/v1/metrics.proto": "9663b2670f980041e73a71a7c09fdf4fe0bc64056be762f2fcbd2642c4d112a3",
+    "proto/opentelemetry/proto/resource/v1/resource.proto": "34fe1c26b8959f09d97656348ae03b105d15a5f07ada0f8f1614ef5dff7d1569",
+    "proto/opentelemetry/proto/trace/v1/trace.proto": "45a33961142210add67d583cc525702fb985afdbae181e6daf2143929bad0613"
+  },
+  "artifacts": {
+    "otlp.d.ts": "a218281c51221a90abf69afa7e44414dd1eae1eaae0c59052872f9fbc39fc305",
+    "otlp.js": "21e437ad5a9a02aa741226bec50f3b40c838a1c36e540471a6f3fda9cca74af1",
+    "schema.json": "665e541727b7b1a278dfd8b35eed35a6d083891deddfd693a10446a51985dd31"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "name": "@tracepatrol/testing",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "bun test --pass-with-no-tests",
+    "test:integration": "bun test --pass-with-no-tests integration",
+    "test:sdk": "SDK_CONFORMANCE=1 bun test sdk",
+    "check": "bun run typecheck && bun run lint && bun run test"
+  },
+  "dependencies": {
+    "@clickhouse/client": "1.25.0",
+    "@tracepatrol/bus": "workspace:*",
+    "@tracepatrol/gateway": "workspace:*",
+    "@tracepatrol/ingester": "workspace:*",
+    "@tracepatrol/memory": "workspace:*",
+    "@tracepatrol/kernel": "workspace:*",
+    "@tracepatrol/otlp": "workspace:*",
+    "@tracepatrol/query": "workspace:*",
+    "@tracepatrol/store-postgres": "workspace:*",
+    "zod": "^4.5.4",
+    "@tracepatrol/config": "workspace:*"
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/api-logs": "0.223.0",
+    "@opentelemetry/exporter-logs-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-logs-otlp-proto": "0.301.2",
+    "@opentelemetry/exporter-metrics-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-metrics-otlp-proto": "0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-trace-otlp-proto": "0.301.2",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-logs": "3.1.1",
+    "@opentelemetry/sdk-metrics": "3.1.1",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
+    "@types/node": "^22.7.4",
+    "typescript": "~5.9.3"
+  }
+}

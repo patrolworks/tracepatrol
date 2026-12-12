@@ -1,0 +1,54 @@
+{
+  "id": "tracepatrol",
+  "title": "TracePatrol",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "stack",
+      "command": "bun scripts/stack.ts run"
+    }
+  ],
+  "secrets": [
+    "DATABASE_URL",
+    "SHELL_TOKEN"
+  ],
+  "credentials": [
+    {
+      "secret": "SHELL_TOKEN",
+      "role": "read"
+    }
+  ],
+  "config": "tracepatrol.yaml",
+  "database": "postgres",
+  "lifecycle": {
+    "configure": "bun scripts/configure.ts",
+    "grant": "bun scripts/grant.ts",
+    "install": "bun run stack install",
+    "upgrade": "bun run stack upgrade",
+    "rollback": "bun run stack rollback",
+    "verify": "bun run stack verify",
+    "doctor": "bun scripts/doctor.ts",
+    "purge": "bun run stack teardown --volumes --confirm"
+  },
+  "offers": [
+    {
+      "name": "telemetry",
+      "grant": "scoped",
+      "urls": {
+        "otlp": {
+          "port": 4318
+        },
+        "query": {
+          "path": "/mcp"
+        }
+      }
+    }
+  ],
+  "listen": {
+    "port": 3202
+  }
+}

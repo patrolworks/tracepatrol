@@ -1,0 +1,29 @@
+{
+  "name": "@tracepatrol/gateway",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "bun test --pass-with-no-tests",
+    "build": "bun build ./src/main.ts --outdir dist --target bun --packages=external --external '@tracepatrol/*'",
+    "check": "bun run typecheck && bun run lint && bun run test && bun run build"
+  },
+  "dependencies": {
+    "@tracepatrol/config": "workspace:*",
+    "@tracepatrol/kernel": "workspace:*",
+    "@tracepatrol/otlp": "workspace:*",
+    "@tracepatrol/profile": "workspace:*",
+    "@tracepatrol/store-postgres": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.4",
+    "typescript": "~5.9.3"
+  },
+  "exports": {
+    "./handler": "./src/handler.ts",
+    "./server": "./src/server.ts"
+  }
+}

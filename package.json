@@ -1,0 +1,35 @@
+{
+  "name": "tracepatrol",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "license": "MIT",
+  "packageManager": "bun@1.4.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "turbo run typecheck && tsc -p scripts",
+    "lint": "turbo run lint && biome check scripts",
+    "format": "biome check --write .",
+    "test": "turbo run test -- --timeout 30000 && bun test --timeout 30000 ./scripts",
+    "build": "turbo run build",
+    "check:secrets": "bun scripts/check-secrets.ts",
+    "check": "bun run typecheck && bun run lint && bun run test && bun run build && bun run check:secrets",
+    "test:integration": "bun scripts/test-integration.ts",
+    "test:sdk": "bun run --filter=@tracepatrol/testing test:sdk",
+    "semconv:doc": "bun packages/testing/semconv/doc-cli.ts",
+    "admin": "bun apps/admin/src/main.ts",
+    "smoke": "bun scripts/smoke.ts",
+    "evaluate-memory": "bun scripts/evaluate-memory.ts",
+    "stack": "bun scripts/stack.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.2.0",
+    "@types/node": "^22.7.4",
+    "bun-types": "^1.4.5",
+    "turbo": "^2.3.3",
+    "typescript": "~5.9.3"
+  }
+}

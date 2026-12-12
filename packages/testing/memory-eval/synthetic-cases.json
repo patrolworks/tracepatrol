@@ -1,0 +1,167 @@
+[
+  {
+    "id": "python-service-1",
+    "scope": "eval-python-service",
+    "stack": "python-service",
+    "phase": "spec",
+    "query": "python request validation schema migration",
+    "expected": [
+      ["python-service-spec-e1-0", "python-service-spec-e1-1", "python-service-spec-e1-2"],
+      ["python-service-spec-e2-0", "python-service-spec-e2-1"]
+    ],
+    "excluded": ["python-service-ci-resolved", "python-service-plan-e1-0", "python-service-build-e1-0"]
+  },
+  {
+    "id": "python-service-2",
+    "scope": "eval-python-service",
+    "stack": "python-service",
+    "phase": "spec",
+    "query": "python request validation schema migration review",
+    "expected": [
+      ["python-service-spec-e1-0", "python-service-spec-e1-1", "python-service-spec-e1-2"],
+      ["python-service-spec-e2-0", "python-service-spec-e2-1"]
+    ],
+    "excluded": ["python-service-ci-resolved", "python-service-plan-e1-0", "python-service-build-e1-0"]
+  },
+  {
+    "id": "python-service-3",
+    "scope": "eval-python-service",
+    "stack": "python-service",
+    "phase": "plan",
+    "query": "python transaction session billing test",
+    "expected": [
+      ["python-service-plan-e1-0", "python-service-plan-e1-1", "python-service-plan-e1-2"],
+      ["python-service-plan-e2-0", "python-service-plan-e2-1"]
+    ],
+    "excluded": ["python-service-ci-resolved", "python-service-spec-e1-0", "python-service-build-e1-0"]
+  },
+  {
+    "id": "python-service-4",
+    "scope": "eval-python-service",
+    "stack": "python-service",
+    "phase": "plan",
+    "query": "python transaction session billing test review",
+    "expected": [
+      ["python-service-plan-e1-0", "python-service-plan-e1-1", "python-service-plan-e1-2"],
+      ["python-service-plan-e2-0", "python-service-plan-e2-1"]
+    ],
+    "excluded": ["python-service-ci-resolved", "python-service-spec-e1-0", "python-service-build-e1-0"]
+  },
+  {
+    "id": "python-service-5",
+    "scope": "eval-python-service",
+    "stack": "python-service",
+    "phase": "build",
+    "query": "python async blocking default argument",
+    "expected": [
+      ["python-service-build-e1-0", "python-service-build-e1-1", "python-service-build-e1-2"],
+      ["python-service-build-e2-0", "python-service-build-e2-1"]
+    ],
+    "excluded": ["python-service-ci-resolved", "python-service-spec-e1-0", "python-service-plan-e1-0"]
+  },
+  {
+    "id": "react-web-1",
+    "scope": "eval-react-web",
+    "stack": "react-web",
+    "phase": "spec",
+    "query": "react form accessibility loading empty state",
+    "expected": [
+      ["react-web-spec-e1-0", "react-web-spec-e1-1", "react-web-spec-e1-2"],
+      ["react-web-spec-e2-0", "react-web-spec-e2-1"]
+    ],
+    "excluded": ["react-web-ci-resolved", "react-web-plan-e1-0", "react-web-build-e1-0"]
+  },
+  {
+    "id": "react-web-2",
+    "scope": "eval-react-web",
+    "stack": "react-web",
+    "phase": "spec",
+    "query": "react form accessibility loading empty state review",
+    "expected": [
+      ["react-web-spec-e1-0", "react-web-spec-e1-1", "react-web-spec-e1-2"],
+      ["react-web-spec-e2-0", "react-web-spec-e2-1"]
+    ],
+    "excluded": ["react-web-ci-resolved", "react-web-plan-e1-0", "react-web-build-e1-0"]
+  },
+  {
+    "id": "react-web-3",
+    "scope": "eval-react-web",
+    "stack": "react-web",
+    "phase": "plan",
+    "query": "react state cart optimistic test",
+    "expected": [
+      ["react-web-plan-e1-0", "react-web-plan-e1-1", "react-web-plan-e1-2"],
+      ["react-web-plan-e2-0", "react-web-plan-e2-1"]
+    ],
+    "excluded": ["react-web-ci-resolved", "react-web-spec-e1-0", "react-web-build-e1-0"]
+  },
+  {
+    "id": "react-web-4",
+    "scope": "eval-react-web",
+    "stack": "react-web",
+    "phase": "plan",
+    "query": "react state cart optimistic test review",
+    "expected": [
+      ["react-web-plan-e1-0", "react-web-plan-e1-1", "react-web-plan-e1-2"],
+      ["react-web-plan-e2-0", "react-web-plan-e2-1"]
+    ],
+    "excluded": ["react-web-ci-resolved", "react-web-spec-e1-0", "react-web-build-e1-0"]
+  },
+  {
+    "id": "react-web-5",
+    "scope": "eval-react-web",
+    "stack": "react-web",
+    "phase": "build",
+    "query": "react effect dependency list key",
+    "expected": [
+      ["react-web-build-e1-0", "react-web-build-e1-1", "react-web-build-e1-2"],
+      ["react-web-build-e2-0", "react-web-build-e2-1"]
+    ],
+    "excluded": ["react-web-ci-resolved", "react-web-spec-e1-0", "react-web-plan-e1-0"]
+  },
+  {
+    "id": "java-1",
+    "scope": "eval-java",
+    "stack": "java",
+    "phase": "spec",
+    "query": "java null response cache thread safety",
+    "expected": [["java-spec-e1-0", "java-spec-e1-1", "java-spec-e1-2"], ["java-spec-e2-0", "java-spec-e2-1"]],
+    "excluded": ["java-ci-resolved", "java-plan-e1-0", "java-build-e1-0"]
+  },
+  {
+    "id": "java-2",
+    "scope": "eval-java",
+    "stack": "java",
+    "phase": "spec",
+    "query": "java null response cache thread safety review",
+    "expected": [["java-spec-e1-0", "java-spec-e1-1", "java-spec-e1-2"], ["java-spec-e2-0", "java-spec-e2-1"]],
+    "excluded": ["java-ci-resolved", "java-plan-e1-0", "java-build-e1-0"]
+  },
+  {
+    "id": "java-3",
+    "scope": "eval-java",
+    "stack": "java",
+    "phase": "plan",
+    "query": "java checked exception service integration test",
+    "expected": [["java-plan-e1-0", "java-plan-e1-1", "java-plan-e1-2"], ["java-plan-e2-0", "java-plan-e2-1"]],
+    "excluded": ["java-ci-resolved", "java-spec-e1-0", "java-build-e1-0"]
+  },
+  {
+    "id": "java-4",
+    "scope": "eval-java",
+    "stack": "java",
+    "phase": "plan",
+    "query": "java checked exception service integration test review",
+    "expected": [["java-plan-e1-0", "java-plan-e1-1", "java-plan-e1-2"], ["java-plan-e2-0", "java-plan-e2-1"]],
+    "excluded": ["java-ci-resolved", "java-spec-e1-0", "java-build-e1-0"]
+  },
+  {
+    "id": "java-5",
+    "scope": "eval-java",
+    "stack": "java",
+    "phase": "build",
+    "query": "java resource closed equals hashCode",
+    "expected": [["java-build-e1-0", "java-build-e1-1", "java-build-e1-2"], ["java-build-e2-0", "java-build-e2-1"]],
+    "excluded": ["java-ci-resolved", "java-spec-e1-0", "java-plan-e1-0"]
+  }
+]
