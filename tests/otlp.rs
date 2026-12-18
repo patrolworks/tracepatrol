@@ -3269,7 +3269,8 @@ async fn emit_reads_token_only_from_file_generates_ids_and_skips_without_alterin
             .as_bytes(),
         &[("TRACEPATROL_TOKEN", TOKEN)],
     );
-    assert!(!out.status.success());
+    assert!(out.status.success(), "missing token must skip exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3379,5 +3380,189 @@ async fn read_full_http_request(stream: &mut TcpStream) -> Vec<u8> {
             return data;
         }
         data.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn json_error_code(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let value: Value = match serde_json::from_str(stderr.trim()) {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+    value["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_local_unavailability_skips_exit_zero_only_usage_flags_nonzero() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let url = format!("http://127.0.0.1:{}/v1/trace", running.addr.port());
+    let event = trace_log_event(None, 9200, json!({})).to_string();
+    let dir = TestDir::new("emit-skip-state");
+    let state = dir.state_dir();
+    let env_canary = random_canary("emitcanary");
+    let base_args = [
+        "emit",
+        "--project",
+        "patrolworks",
+        "--repository",
+        "tracepatrol",
+        "--url",
+        &url,
+    ];
+
+    // 1) State dir missing -> skip exit 0 with sanitized typed error on stderr.
+    let missing_state = dir.path.join("missing-state");
+    let mut args = base_args.to_vec();
+    args.extend(["--state-dir", missing_state.to_str().unwrap()]);
+    let out = run_bin_env(
+        &args,
+        event.as_bytes(),
+        &[("TRACEPATROL_TOKEN", env_canary.as_str())],
+    );
+    assert!(out.status.success(), "missing state dir must exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&env_canary));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(missing_state.to_str().unwrap()));
+
+    // 2) auth.token removed (post-cleanup state) -> skip exit 0.
+    create_state_dir(&state);
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    let mut args = base_args.to_vec();
+    args.extend(["--state-dir", state.to_str().unwrap()]);
+    let out = run_bin_env(
+        &args,
+        event.as_bytes(),
+        &[("TRACEPATROL_TOKEN", env_canary.as_str())],
+    );
+    assert!(out.status.success(), "removed token must exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&env_canary));
+
+    // 3) allowed_pairs absent and no --allow-pair -> pair not allowed skip exit 0.
+    write_0600(&state.join("auth.token"), TOKEN.as_bytes());
+    std::fs::remove_file(state.join("allowed_pairs")).unwrap();
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "missing allowed_pairs must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+
+    // 4) allowed_pairs unreadable/loose permissions -> skip exit 0 seen as typed rejected.
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    std::fs::set_permissions(
+        state.join("allowed_pairs"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "loose allowed_pairs must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+    std::fs::set_permissions(
+        state.join("allowed_pairs"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    // 5) Pair not permitted -> skip exit 0 without value echo; no rows added.
+    write_0600(&state.join("allowed_pairs"), b"other:otherrepo\n");
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "disallowed pair must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("tracepatrol"));
+    assert_eq!(query_rows(&running.state).len(), 0);
+
+    // 6) Receiver unavailable/timeout preserved as exit 0.
+    let stalled = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let stalled_url = format!(
+        "http://127.0.0.1:{}/v1/trace",
+        stalled.local_addr().unwrap().port()
+    );
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled.accept().await {
+            held.push(stream);
+            if held.len() >= 4 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    let mut stall_args = base_args.to_vec();
+    let url_pos = stall_args.iter().position(|a| *a == "--url").unwrap() + 1;
+    stall_args[url_pos] = stalled_url.as_str();
+    stall_args.extend([
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--timeout-ms",
+        "80",
+        "--retries",
+        "1",
+    ]);
+    let out = run_bin_env(&stall_args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "timeout must exit 0");
+    assert!(query_rows(&running.state).len() == 0);
+    stall_task.abort();
+    let _ = stall_task.await;
+
+    // 7) 429/503 responses are retried bounded and skip with exit 0.
+    for status in [429u16, 503u16] {
+        let stub = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let stub_url = format!(
+            "http://127.0.0.1:{}/v1/trace",
+            stub.local_addr().unwrap().port()
+        );
+        let stub_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = stub.accept().await {
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            }
+        });
+        let mut args = base_args.to_vec();
+        let url_pos = args.iter().position(|a| *a == "--url").unwrap() + 1;
+        args[url_pos] = stub_url.as_str();
+        args.extend(["--state-dir", state.to_str().unwrap(), "--retries", "1"]);
+        let out = run_bin_env(&args, event.as_bytes(), &[]);
+        assert!(out.status.success(), "HTTP {status} skip must exit 0");
+        let _ = stub_task.await;
+    }
+
+    // 8) Only usage/flag errors return non-zero (unknown flag, missing required flag, bad endpoint).
+    for bad_args in [
+        vec!["emit", "--bogus"],
+        vec!["emit", "--state-dir", state.to_str().unwrap()],
+        vec![
+            "emit",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--url",
+            "http://example.com/v1/trace",
+        ],
+    ] {
+        let out = run_bin_env(&bad_args, b"", &[]);
+        assert!(
+            !out.status.success(),
+            "usage error must be non-zero: {bad_args:?}"
+        );
+        assert!(!json_error_code(&out).is_empty());
     }
 }

@@ -52,6 +52,8 @@ Defaults: --state-dir $HOME/.local/share/tracepatrol; query/tail/export limit 20
 tail is a one-shot query (no follow); pass --cursor SEQ to resume after the last consumed seq.
 Prune is global and prefix-only by seq; filters apply only to query/tail/export. Multiple prune
 criteria intersect: prune deletes no more than the smallest cutoff of any criterion supplied.
+emit skips missing/unreadable local state/token/allowlist or disallowed pair with sanitized typed
+error on stderr and exit code 0; only usage/flag errors (unknown/missing/invalid flags) exit non-zero.
 ";
 
 pub fn run(args: Vec<String>) -> Result<(), TraceError> {
@@ -637,6 +639,19 @@ fn parse_limit_usize(value: String, field: &'static str) -> Result<usize, TraceE
         .ok_or(TraceError::InvalidConfig(field))
 }
 
+fn emit_skip(error: TraceError) -> Result<(), TraceError> {
+    let value = json!({
+        "error": {
+            "code": error.code(),
+            "message": error.message(),
+        }
+    });
+    if let Ok(text) = canonical_json(&value) {
+        let _ = writeln!(io::stderr(), "{text}");
+    }
+    Ok(())
+}
+
 fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
     let mut state_dir: Option<String> = None;
     let mut project: Option<String> = None;
@@ -696,30 +711,43 @@ fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
     }
     let project = project.ok_or(TraceError::Usage("--project is required"))?;
     let repository = repository.ok_or(TraceError::Usage("--repository is required"))?;
-    crate::config::validate_slug(&project)?;
-    crate::config::validate_slug(&repository)?;
+    crate::config::validate_slug(&project)
+        .map_err(|_| TraceError::Usage("invalid project slug"))?;
+    crate::config::validate_slug(&repository)
+        .map_err(|_| TraceError::Usage("invalid repository slug"))?;
+    // Flag syntax/usage errors above may return non-zero; local state/token/allowlist
+    // unavailability below is a telemetry skip and must keep exit code 0.
+    let (host, port) = crate::emit::parse_endpoint(&url)
+        .map_err(|_| TraceError::Usage("invalid emit endpoint"))?;
     let state_dir = parse_state_dir(state_dir);
-    let allow = AllowConfig::load(&state_dir, &allow_flags, false)?;
-    allow.require_pair(&project, &repository)?;
+    let allow = match AllowConfig::load(&state_dir, &allow_flags, false) {
+        Ok(allow) => allow,
+        Err(error) => return emit_skip(error),
+    };
+    if let Err(error) = allow.require_pair(&project, &repository) {
+        return emit_skip(error);
+    }
     if context.run_id.is_none() {
         if let Ok(public_run_id) = std::env::var("TRACEPATROL_RUN_ID") {
             context.run_id = Some(public_run_id);
         }
     }
-    let (host, port) = crate::emit::parse_endpoint(&url)?;
     // Token only from the 0600 state-dir file; never argv/env/stdout/log.
-    let token = crate::otlp::load_token(&state_dir)?;
+    let token = match crate::otlp::load_token(&state_dir) {
+        Ok(token) => token,
+        Err(error) => return emit_skip(error),
+    };
     let input = match read_input(input_path.as_deref(), &state_dir) {
         Ok(input) => input,
-        Err(_) => return Ok(()),
+        Err(error) => return emit_skip(error),
     };
     let text = match std::str::from_utf8(&input) {
         Ok(text) => text,
-        Err(_) => return Ok(()),
+        Err(_) => return emit_skip(TraceError::InvalidJson),
     };
     let raw_events = match crate::emit::parse_input_events(text) {
         Ok(events) => events,
-        Err(_) => return Ok(()),
+        Err(error) => return emit_skip(error),
     };
     if raw_events.is_empty() {
         return Ok(());
@@ -728,12 +756,12 @@ fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
     for event in raw_events {
         match crate::emit::prepare_event(event, &project, &repository, &context) {
             Ok(event) => prepared.push(event),
-            Err(_) => return Ok(()),
+            Err(error) => return emit_skip(error),
         }
     }
     let body = match crate::emit::encode_batch(&prepared) {
         Ok(body) => body,
-        Err(_) => return Ok(()),
+        Err(error) => return emit_skip(error),
     };
     let outcome = crate::emit::post_with_retries(
         &host,

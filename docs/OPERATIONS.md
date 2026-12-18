@@ -118,7 +118,10 @@ Create mode-0600 files inside the state directory:
 - `tracepatrol emit --state-dir DIR --project P --repository R --allow-pair P:R --url URL ...`
   reads `auth.token` directly from the 0600 file (never env/argv), accepts JSON/JSONL on stdin or
   file, injects fresh CSPRNG event ids before attempt 1 and reuses the same id/body for bounded
-  retries; timeout/error/skip exits 0 so caller flows are unaffected. Correlate with
+  retries; timeout/error/skip exits 0 so caller flows are unaffected. Missing/removed/unreadable
+  state dir, auth.token or allowed_pairs, or a pair not allowed by config, is a skip with
+  sanitized typed error JSON on stderr (no value/secret echo) and exit 0; only usage/flag errors
+  (unknown/missing/invalid flags or endpoint) return non-zero. Correlate with
   `--harness/--actor/--outcome/--card/--issue/--pr/--step/--token-type` and public `run_id` via
   `--run-id` or `TRACEPATROL_RUN_ID`. Do not put tokens in environment or arguments.
 - Native Claude minimum map: `model -> gen_ai.request.model`, `type -> tracepatrol.token.type`
