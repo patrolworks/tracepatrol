@@ -1,0 +1,870 @@
+//! Wire-independent OTLP model shared by JSON and protobuf decoders, plus normalization into
+//! the existing trace/1 pipeline (redaction, canonical hash and store are reused unchanged).
+
+use serde_json::{Map, Number, Value};
+
+use crate::canonical::canonical_f64_decimal;
+use crate::config::AllowConfig;
+use crate::error::TraceError;
+use crate::trace1::{normalize_value, Event, IngestMode};
+
+#[derive(Clone, Debug)]
+pub enum AttrValue {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Drop,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attr {
+    pub key: String,
+    pub value: AttrValue,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Resource {
+    pub attributes: Vec<Attr>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PermanentReject {
+    Record,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogRecord {
+    pub time_unix_nano: u64,
+    pub observed_time_unix_nano: u64,
+    pub severity_number: i32,
+    pub event_name: String,
+    pub attributes: Vec<Attr>,
+    pub trace_id: Option<Vec<u8>>,
+    pub span_id: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogsScope {
+    pub records: Vec<Result<LogRecord, PermanentReject>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogsResource {
+    pub resource: Option<Resource>,
+    pub scopes: Vec<LogsScope>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogsRequest {
+    pub resources: Vec<LogsResource>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpanLink {
+    pub trace_id: Option<Vec<u8>>,
+    pub span_id: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpanRecord {
+    pub trace_id: Option<Vec<u8>>,
+    pub span_id: Option<Vec<u8>>,
+    pub parent_span_id: Option<Vec<u8>>,
+    pub name: String,
+    pub start_time_unix_nano: u64,
+    pub end_time_unix_nano: u64,
+    pub status_code: i32,
+    pub attributes: Vec<Attr>,
+    pub links: Vec<SpanLink>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TracesScope {
+    pub spans: Vec<Result<SpanRecord, PermanentReject>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TracesResource {
+    pub resource: Option<Resource>,
+    pub scopes: Vec<TracesScope>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TracesRequest {
+    pub resources: Vec<TracesResource>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PointValue {
+    Int(i64),
+    Double(f64),
+}
+
+#[derive(Clone, Debug)]
+pub struct NumberPoint {
+    pub attributes: Vec<Attr>,
+    pub start_time_unix_nano: u64,
+    pub time_unix_nano: u64,
+    pub flags: u32,
+    pub value: PointValue,
+}
+
+#[derive(Clone, Debug)]
+pub enum MetricData {
+    Gauge {
+        points: Vec<Result<NumberPoint, PermanentReject>>,
+    },
+    Sum {
+        points: Vec<Result<NumberPoint, PermanentReject>>,
+        temporality: i32,
+        is_monotonic: bool,
+    },
+    Unsupported {
+        point_count: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Metric {
+    pub name: String,
+    pub unit: String,
+    pub data: MetricData,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MetricsScope {
+    pub metrics: Vec<Metric>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MetricsResource {
+    pub resource: Option<Resource>,
+    pub scopes: Vec<MetricsScope>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MetricsRequest {
+    pub resources: Vec<MetricsResource>,
+}
+
+#[derive(Clone, Debug)]
+pub enum SignalRequest {
+    Logs(LogsRequest),
+    Traces(TracesRequest),
+    Metrics(MetricsRequest),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Logs,
+    Traces,
+    Metrics,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_header_bytes: usize,
+    pub max_wire_bytes: usize,
+    pub max_uncompressed_bytes: usize,
+    pub max_active: usize,
+    pub max_queued: usize,
+    pub global_budget_bytes: usize,
+    pub deadline_ms: u64,
+    pub max_records: usize,
+    pub max_attrs: usize,
+    pub max_string_bytes: usize,
+    pub max_depth: usize,
+    pub max_response_bytes: usize,
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits {
+    max_header_bytes: 16 * 1024,
+    max_wire_bytes: 4 * 1024 * 1024,
+    max_uncompressed_bytes: 16 * 1024 * 1024,
+    max_active: 8,
+    max_queued: 32,
+    global_budget_bytes: 32 * 1024 * 1024,
+    deadline_ms: 10_000,
+    max_records: 2048,
+    max_attrs: 128,
+    max_string_bytes: 4096,
+    max_depth: 8,
+    max_response_bytes: 1024 * 1024,
+};
+
+#[derive(Clone, Debug)]
+pub struct NormalizedBatch {
+    pub events: Vec<Event>,
+    pub rejected: u64,
+    pub had_records: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NormalizeError;
+
+impl Limits {
+    pub fn validate_lowered(&self) -> Result<(), TraceError> {
+        let checks = [
+            (self.max_header_bytes, DEFAULT_LIMITS.max_header_bytes),
+            (self.max_wire_bytes, DEFAULT_LIMITS.max_wire_bytes),
+            (
+                self.max_uncompressed_bytes,
+                DEFAULT_LIMITS.max_uncompressed_bytes,
+            ),
+            (self.max_active, DEFAULT_LIMITS.max_active),
+            (self.max_queued, DEFAULT_LIMITS.max_queued),
+            (self.global_budget_bytes, DEFAULT_LIMITS.global_budget_bytes),
+            (self.max_records, DEFAULT_LIMITS.max_records),
+            (self.max_attrs, DEFAULT_LIMITS.max_attrs),
+            (self.max_string_bytes, DEFAULT_LIMITS.max_string_bytes),
+            (self.max_depth, DEFAULT_LIMITS.max_depth),
+            (self.max_response_bytes, DEFAULT_LIMITS.max_response_bytes),
+        ];
+        if checks
+            .iter()
+            .any(|(value, hard)| *value == 0 || *value > *hard)
+            || self.deadline_ms == 0
+            || self.deadline_ms > DEFAULT_LIMITS.deadline_ms
+        {
+            return Err(TraceError::InvalidConfig(
+                "server limits must be positive and not exceed hard defaults",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn check_string(value: &str, limits: &Limits) -> Result<(), NormalizeError> {
+    if value.len() > limits.max_string_bytes {
+        Err(NormalizeError)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn check_attrs(attrs: &[Attr], limits: &Limits) -> Result<(), NormalizeError> {
+    if attrs.len() > limits.max_attrs {
+        return Err(NormalizeError);
+    }
+    for attr in attrs {
+        check_string(&attr.key, limits)?;
+        if let AttrValue::Str(text) = &attr.value {
+            check_string(text, limits)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_request_limits(
+    request: &SignalRequest,
+    limits: &Limits,
+) -> Result<(), NormalizeError> {
+    let mut records = 0usize;
+    match request {
+        SignalRequest::Logs(logs) => {
+            for resource in &logs.resources {
+                if let Some(res) = &resource.resource {
+                    check_attrs(&res.attributes, limits)?;
+                }
+                for scope in &resource.scopes {
+                    for record in &scope.records {
+                        records += 1;
+                        if let Ok(record) = record {
+                            check_string(&record.event_name, limits)?;
+                            check_attrs(&record.attributes, limits)?;
+                        }
+                    }
+                }
+            }
+        }
+        SignalRequest::Traces(traces) => {
+            for resource in &traces.resources {
+                if let Some(res) = &resource.resource {
+                    check_attrs(&res.attributes, limits)?;
+                }
+                for scope in &resource.scopes {
+                    for span in &scope.spans {
+                        records += 1;
+                        if let Ok(span) = span {
+                            check_string(&span.name, limits)?;
+                            check_attrs(&span.attributes, limits)?;
+                        }
+                    }
+                }
+            }
+        }
+        SignalRequest::Metrics(metrics) => {
+            for resource in &metrics.resources {
+                if let Some(res) = &resource.resource {
+                    check_attrs(&res.attributes, limits)?;
+                }
+                for scope in &resource.scopes {
+                    for metric in &scope.metrics {
+                        check_string(&metric.name, limits)?;
+                        check_string(&metric.unit, limits)?;
+                        match &metric.data {
+                            MetricData::Gauge { points } | MetricData::Sum { points, .. } => {
+                                records += points.len();
+                                for point in points.iter().flatten() {
+                                    check_attrs(&point.attributes, limits)?;
+                                }
+                            }
+                            MetricData::Unsupported { point_count } => {
+                                records += point_count;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if records > limits.max_records {
+        return Err(NormalizeError);
+    }
+    Ok(())
+}
+
+pub fn normalize_request(
+    request: SignalRequest,
+    config: &AllowConfig,
+    header_pair: Option<&(String, String)>,
+    default_pair: Option<&(String, String)>,
+) -> Result<NormalizedBatch, NormalizeError> {
+    match request {
+        SignalRequest::Logs(logs) => normalize_logs(logs, config, header_pair, default_pair),
+        SignalRequest::Traces(traces) => {
+            normalize_traces(traces, config, header_pair, default_pair)
+        }
+        SignalRequest::Metrics(metrics) => {
+            normalize_metrics(metrics, config, header_pair, default_pair)
+        }
+    }
+}
+
+fn resolve_pair(
+    resource: Option<&Resource>,
+    header_pair: Option<&(String, String)>,
+    default_pair: Option<&(String, String)>,
+    config: &AllowConfig,
+) -> Result<(String, String, Option<String>), NormalizeError> {
+    let mut project_attr: Option<String> = None;
+    let mut repo_attr: Option<String> = None;
+    let mut service: Option<String> = None;
+    if let Some(resource) = resource {
+        for attr in &resource.attributes {
+            if attr.key == "tracepatrol.project" {
+                let AttrValue::Str(value) = &attr.value else {
+                    return Err(NormalizeError);
+                };
+                if project_attr.as_deref().is_some_and(|old| old != value) {
+                    return Err(NormalizeError);
+                }
+                project_attr = Some(value.clone());
+            } else if attr.key == "tracepatrol.repository" {
+                let AttrValue::Str(value) = &attr.value else {
+                    return Err(NormalizeError);
+                };
+                if repo_attr.as_deref().is_some_and(|old| old != value) {
+                    return Err(NormalizeError);
+                }
+                repo_attr = Some(value.clone());
+            } else if attr.key == "service.name" {
+                if let AttrValue::Str(value) = &attr.value {
+                    service = Some(value.clone());
+                }
+            }
+        }
+    }
+    let resource_pair = match (project_attr, repo_attr) {
+        (None, None) => None,
+        (Some(project), Some(repository)) => {
+            if crate::config::validate_slug(&project).is_err()
+                || crate::config::validate_slug(&repository).is_err()
+            {
+                return Err(NormalizeError);
+            }
+            config
+                .require_pair(&project, &repository)
+                .map_err(|_| NormalizeError)?;
+            let pair = (project, repository);
+            if let Some(header) = header_pair {
+                if header != &pair {
+                    return Err(NormalizeError);
+                }
+            }
+            Some(pair)
+        }
+        _ => return Err(NormalizeError),
+    };
+    let pair = if let Some(pair) = resource_pair {
+        pair
+    } else if let Some(header) = header_pair {
+        header.clone()
+    } else if let Some(default) = default_pair {
+        default.clone()
+    } else {
+        return Err(NormalizeError);
+    };
+    config
+        .require_pair(&pair.0, &pair.1)
+        .map_err(|_| NormalizeError)?;
+    Ok((pair.0, pair.1, service))
+}
+
+fn attr_to_json(attr: &Attr) -> Option<Value> {
+    match &attr.value {
+        AttrValue::Str(text) => Some(Value::String(text.clone())),
+        AttrValue::Bool(flag) => Some(Value::Bool(*flag)),
+        AttrValue::Int(number) => Some(Value::Number(Number::from(*number))),
+        AttrValue::Double(number) => canonical_f64_decimal(*number).ok().map(Value::String),
+        AttrValue::Drop => None,
+    }
+}
+
+fn attributes_json(attrs: &[Attr]) -> Value {
+    let mut map = Map::new();
+    for attr in attrs {
+        if let Some(value) = attr_to_json(attr) {
+            map.insert(attr.key.clone(), value);
+        }
+    }
+    Value::Object(map)
+}
+
+fn base_map(project: &str, repository: &str, kind: &str, event_time: u64) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("schema".to_string(), Value::String("trace/1".into()));
+    map.insert("project".to_string(), Value::String(project.to_string()));
+    map.insert(
+        "repository".to_string(),
+        Value::String(repository.to_string()),
+    );
+    map.insert("kind".to_string(), Value::String(kind.to_string()));
+    map.insert("event_time".to_string(), Value::Number(event_time.into()));
+    map
+}
+
+fn normalize_one(
+    value: Value,
+    config: &AllowConfig,
+    pair: &(String, String),
+) -> Result<Event, PermanentReject> {
+    normalize_value(
+        value,
+        config,
+        IngestMode::Common,
+        Some((pair.0.as_str(), pair.1.as_str())),
+    )
+    .map_err(|_| PermanentReject::Record)
+}
+
+fn push_service(map: &mut Map<String, Value>, service: &Option<String>) {
+    if let Some(service) = service {
+        map.insert("service".to_string(), Value::String(service.clone()));
+    }
+}
+
+fn normalize_logs(
+    request: LogsRequest,
+    config: &AllowConfig,
+    header_pair: Option<&(String, String)>,
+    default_pair: Option<&(String, String)>,
+) -> Result<NormalizedBatch, NormalizeError> {
+    let mut resolved = Vec::new();
+    for resource in &request.resources {
+        resolved.push(resolve_pair(
+            resource.resource.as_ref(),
+            header_pair,
+            default_pair,
+            config,
+        )?);
+    }
+    let mut events = Vec::new();
+    let mut rejected = 0u64;
+    let mut had_records = false;
+    for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        for scope in &resource.scopes {
+            for record in &scope.records {
+                had_records = true;
+                let record = match record {
+                    Ok(record) => record,
+                    Err(_) => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                if record.severity_number < 0 || record.severity_number > 24 {
+                    rejected += 1;
+                    continue;
+                }
+                let event_time = if record.time_unix_nano > 0 {
+                    record.time_unix_nano
+                } else {
+                    record.observed_time_unix_nano
+                };
+                let mut map = base_map(&project, &repository, "log", event_time);
+                if !record.event_name.is_empty() {
+                    map.insert("name".to_string(), Value::String(record.event_name.clone()));
+                }
+                if record.severity_number >= 17 {
+                    map.insert("status".to_string(), Value::String("error".into()));
+                } else if record.severity_number >= 1 {
+                    map.insert("status".to_string(), Value::String("ok".into()));
+                }
+                match &record.trace_id {
+                    Some(bytes) if !bytes.is_empty() => {
+                        if bytes.len() != 16 {
+                            rejected += 1;
+                            continue;
+                        }
+                        map.insert("trace_id".to_string(), Value::String(hex::encode(bytes)));
+                    }
+                    _ => {}
+                }
+                match &record.span_id {
+                    Some(bytes) if !bytes.is_empty() => {
+                        if bytes.len() != 8 {
+                            rejected += 1;
+                            continue;
+                        }
+                        map.insert("span_id".to_string(), Value::String(hex::encode(bytes)));
+                    }
+                    _ => {}
+                }
+                map.insert(
+                    "attributes".to_string(),
+                    attributes_json(&record.attributes),
+                );
+                push_service(&mut map, &service);
+                match normalize_one(
+                    Value::Object(map),
+                    config,
+                    &(project.clone(), repository.clone()),
+                ) {
+                    Ok(event) => events.push(event),
+                    Err(_) => rejected += 1,
+                }
+            }
+        }
+    }
+    Ok(NormalizedBatch {
+        events,
+        rejected,
+        had_records,
+    })
+}
+
+fn span_hex(
+    bytes: &Option<Vec<u8>>,
+    len: usize,
+    required: bool,
+) -> Result<Option<String>, PermanentReject> {
+    match bytes {
+        None => {
+            if required {
+                Err(PermanentReject::Record)
+            } else {
+                Ok(None)
+            }
+        }
+        Some(bytes) if bytes.is_empty() => {
+            if required {
+                Err(PermanentReject::Record)
+            } else {
+                Ok(None)
+            }
+        }
+        Some(bytes) if bytes.len() == len => Ok(Some(hex::encode(bytes))),
+        Some(_) => Err(PermanentReject::Record),
+    }
+}
+
+fn normalize_traces(
+    request: TracesRequest,
+    config: &AllowConfig,
+    header_pair: Option<&(String, String)>,
+    default_pair: Option<&(String, String)>,
+) -> Result<NormalizedBatch, NormalizeError> {
+    let mut resolved = Vec::new();
+    for resource in &request.resources {
+        resolved.push(resolve_pair(
+            resource.resource.as_ref(),
+            header_pair,
+            default_pair,
+            config,
+        )?);
+    }
+    let mut events = Vec::new();
+    let mut rejected = 0u64;
+    let mut had_records = false;
+    for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        for scope in &resource.scopes {
+            for span in &scope.spans {
+                had_records = true;
+                let span = match span {
+                    Ok(span) => span,
+                    Err(_) => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                let trace_id = match span_hex(&span.trace_id, 16, true) {
+                    Ok(Some(value)) => value,
+                    _ => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                let span_id = match span_hex(&span.span_id, 8, true) {
+                    Ok(Some(value)) => value,
+                    _ => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                let parent_span_id = match span_hex(&span.parent_span_id, 8, false) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                let status = match span.status_code {
+                    0 => None,
+                    1 => Some("ok"),
+                    2 => Some("error"),
+                    _ => {
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                if span.end_time_unix_nano < span.start_time_unix_nano {
+                    rejected += 1;
+                    continue;
+                }
+                let duration_ms = (span.end_time_unix_nano - span.start_time_unix_nano) / 1_000_000;
+                let mut map = base_map(&project, &repository, "span", span.start_time_unix_nano);
+                map.insert("trace_id".to_string(), Value::String(trace_id));
+                map.insert("span_id".to_string(), Value::String(span_id));
+                if let Some(parent) = parent_span_id {
+                    map.insert("parent_span_id".to_string(), Value::String(parent));
+                }
+                map.insert("duration_ms".to_string(), Value::Number(duration_ms.into()));
+                if let Some(status) = status {
+                    map.insert("status".to_string(), Value::String(status.into()));
+                }
+                if !span.name.is_empty() {
+                    map.insert("name".to_string(), Value::String(span.name.clone()));
+                }
+                let mut links = Vec::new();
+                let mut links_ok = true;
+                for link in &span.links {
+                    let link_trace = match span_hex(&link.trace_id, 16, true) {
+                        Ok(Some(value)) => value,
+                        _ => {
+                            links_ok = false;
+                            break;
+                        }
+                    };
+                    let link_span = match span_hex(&link.span_id, 8, true) {
+                        Ok(Some(value)) => value,
+                        _ => {
+                            links_ok = false;
+                            break;
+                        }
+                    };
+                    let mut link_map = Map::new();
+                    link_map.insert("trace_id".to_string(), Value::String(link_trace));
+                    link_map.insert("span_id".to_string(), Value::String(link_span));
+                    links.push(Value::Object(link_map));
+                }
+                if !links_ok {
+                    rejected += 1;
+                    continue;
+                }
+                if !links.is_empty() {
+                    map.insert("links".to_string(), Value::Array(links));
+                }
+                map.insert("attributes".to_string(), attributes_json(&span.attributes));
+                push_service(&mut map, &service);
+                match normalize_one(
+                    Value::Object(map),
+                    config,
+                    &(project.clone(), repository.clone()),
+                ) {
+                    Ok(event) => events.push(event),
+                    Err(_) => rejected += 1,
+                }
+            }
+        }
+    }
+    Ok(NormalizedBatch {
+        events,
+        rejected,
+        had_records,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_metric_point(
+    project: &str,
+    repository: &str,
+    service: &Option<String>,
+    metric: &Metric,
+    point: &NumberPoint,
+    instrument: &str,
+    temporality: Option<&str>,
+    is_monotonic: Option<bool>,
+    config: &AllowConfig,
+) -> Result<Event, PermanentReject> {
+    let value = match &point.value {
+        PointValue::Int(number) => number.to_string(),
+        PointValue::Double(number) => {
+            canonical_f64_decimal(*number).map_err(|_| PermanentReject::Record)?
+        }
+    };
+    let mut map = base_map(project, repository, "metric", point.time_unix_nano);
+    map.insert(
+        "metric_name".to_string(),
+        Value::String(metric.name.clone()),
+    );
+    if !metric.unit.is_empty() {
+        map.insert("unit".to_string(), Value::String(metric.unit.clone()));
+    }
+    map.insert(
+        "instrument".to_string(),
+        Value::String(instrument.to_string()),
+    );
+    if let Some(temporality) = temporality {
+        map.insert(
+            "temporality".to_string(),
+            Value::String(temporality.to_string()),
+        );
+    }
+    if let Some(is_monotonic) = is_monotonic {
+        map.insert("is_monotonic".to_string(), Value::Bool(is_monotonic));
+    }
+    if point.start_time_unix_nano > 0 {
+        map.insert(
+            "start_time_unix_nano".to_string(),
+            Value::Number(point.start_time_unix_nano.into()),
+        );
+    }
+    map.insert(
+        "flags".to_string(),
+        Value::Number(Number::from(point.flags)),
+    );
+    map.insert("value".to_string(), Value::String(value));
+    map.insert("attributes".to_string(), attributes_json(&point.attributes));
+    push_service(&mut map, service);
+    normalize_one(
+        Value::Object(map),
+        config,
+        &(project.to_string(), repository.to_string()),
+    )
+}
+
+fn normalize_metrics(
+    request: MetricsRequest,
+    config: &AllowConfig,
+    header_pair: Option<&(String, String)>,
+    default_pair: Option<&(String, String)>,
+) -> Result<NormalizedBatch, NormalizeError> {
+    let mut resolved = Vec::new();
+    for resource in &request.resources {
+        resolved.push(resolve_pair(
+            resource.resource.as_ref(),
+            header_pair,
+            default_pair,
+            config,
+        )?);
+    }
+    let mut events = Vec::new();
+    let mut rejected = 0u64;
+    let mut had_records = false;
+    for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        for scope in &resource.scopes {
+            for metric in &scope.metrics {
+                match &metric.data {
+                    MetricData::Unsupported { point_count } => {
+                        if *point_count > 0 {
+                            had_records = true;
+                            rejected += *point_count as u64;
+                        }
+                    }
+                    MetricData::Gauge { points } => {
+                        for point in points {
+                            had_records = true;
+                            let point = match point {
+                                Ok(point) => point,
+                                Err(_) => {
+                                    rejected += 1;
+                                    continue;
+                                }
+                            };
+                            match normalize_metric_point(
+                                &project,
+                                &repository,
+                                &service,
+                                metric,
+                                point,
+                                "gauge",
+                                None,
+                                None,
+                                config,
+                            ) {
+                                Ok(event) => events.push(event),
+                                Err(_) => rejected += 1,
+                            }
+                        }
+                    }
+                    MetricData::Sum {
+                        points,
+                        temporality,
+                        is_monotonic,
+                    } => {
+                        let temporality_text = match temporality {
+                            1 => Some("delta"),
+                            2 => Some("cumulative"),
+                            _ => None,
+                        };
+                        for point in points {
+                            had_records = true;
+                            let point = match point {
+                                Ok(point) => point,
+                                Err(_) => {
+                                    rejected += 1;
+                                    continue;
+                                }
+                            };
+                            if temporality_text.is_none() {
+                                rejected += 1;
+                                continue;
+                            }
+                            match normalize_metric_point(
+                                &project,
+                                &repository,
+                                &service,
+                                metric,
+                                point,
+                                "sum",
+                                temporality_text,
+                                Some(*is_monotonic),
+                                config,
+                            ) {
+                                Ok(event) => events.push(event),
+                                Err(_) => rejected += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(NormalizedBatch {
+        events,
+        rejected,
+        had_records,
+    })
+}

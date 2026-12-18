@@ -8,6 +8,10 @@ grep -q "MIT License" LICENSE
 test -s README.md
 test -s THIRD_PARTY_NOTICES.md
 test -s Cargo.lock
+test -s src/otlp/generated/LICENSE
+test -s src/otlp/generated/NOTICE
+grep -q 'Apache License' src/otlp/generated/LICENSE
+grep -q 'OpenTelemetry' src/otlp/generated/NOTICE
 grep -q 'channel = "1.95.0"' rust-toolchain.toml
 test -s .github/workflows/ci.yml
 if grep -Eqi 'continue-on-error|self-hosted|runs-on:.*tiered' .github/workflows/ci.yml; then

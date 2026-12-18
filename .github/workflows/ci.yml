@@ -70,6 +70,9 @@ jobs:
       - name: Machine paths and secret literals
         if: runner.os == 'Linux'
         run: bash scripts/ci/check-machine-paths.sh
+      - name: OTLP proto manifest and license
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/check-otlp-proto.sh
       - name: Dependency policy
         if: runner.os == 'Linux'
         run: bash scripts/ci/check-deps.sh

@@ -33,6 +33,14 @@ USAGE:
       [--dry-run]
   tracepatrol cursor --state-dir DIR [--store-id ID] [--seq SEQ]
   tracepatrol doctor --state-dir DIR
+  tracepatrol token --state-dir DIR [--rotate]
+  tracepatrol serve --state-dir DIR [--bind 127.0.0.1|::1] [--port 4318] \\
+      [--allow-pair P:R]... [--allow-session ID]... [--allow-terminal ID]... \\
+      [--allow-name NAME]... [--default-project P --default-repository R] \\
+      [--max-header-bytes N] [--max-wire-bytes N] [--max-uncompressed-bytes N] \\
+      [--max-active N] [--max-queued N] [--max-budget-bytes N] [--deadline-ms N] \\
+      [--max-records N] [--max-attrs N] [--max-string-bytes N] [--max-depth N] \\
+      [--max-response-bytes N]
   tracepatrol --version | --help
 
 Defaults: --state-dir $HOME/.local/share/tracepatrol; query/tail/export limit 200 (max 1000).
@@ -63,6 +71,8 @@ pub fn run(args: Vec<String>) -> Result<(), TraceError> {
         "prune" => cmd_prune(rest),
         "cursor" => cmd_cursor(rest),
         "doctor" => cmd_doctor(rest),
+        "token" => cmd_token(rest),
+        "serve" => cmd_serve(rest),
         _ => Err(TraceError::Usage("unknown command")),
     }
 }
@@ -593,6 +603,155 @@ fn ensure_not_protected(target: &Path, state_dir: &Path) -> Result<(), TraceErro
         }
     }
     Ok(())
+}
+
+fn cmd_token(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut rotate = false;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--rotate" => rotate = true,
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    let state_dir = parse_state_dir(state_dir);
+    crate::otlp::generate_token(&state_dir, rotate)?;
+    let output = json!({"created": true, "file": crate::otlp::TOKEN_FILE});
+    println!("{}", canonical_json(&output)?);
+    Ok(())
+}
+
+fn parse_limit_usize(value: String, field: &'static str) -> Result<usize, TraceError> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|parsed| *parsed > 0)
+        .ok_or(TraceError::InvalidConfig(field))
+}
+
+fn cmd_serve(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut bind_host = "127.0.0.1".to_string();
+    let mut port: u16 = 4318;
+    let mut allow_flags = CliAllowFlags::default();
+    let mut default_project: Option<String> = None;
+    let mut default_repository: Option<String> = None;
+    let mut limits = crate::otlp::DEFAULT_LIMITS;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--bind" => bind_host = parser.value("--bind")?,
+            "--port" => {
+                port = parser
+                    .value("--port")?
+                    .parse::<u16>()
+                    .map_err(|_| TraceError::InvalidConfig("invalid port"))?
+            }
+            "--allow-pair" => allow_flags.pairs.push(parser.value("--allow-pair")?),
+            "--allow-session" => allow_flags.sessions.push(parser.value("--allow-session")?),
+            "--allow-terminal" => allow_flags
+                .terminals
+                .push(parser.value("--allow-terminal")?),
+            "--allow-name" => allow_flags.names.push(parser.value("--allow-name")?),
+            "--default-project" => default_project = Some(parser.value("--default-project")?),
+            "--default-repository" => {
+                default_repository = Some(parser.value("--default-repository")?)
+            }
+            "--max-header-bytes" => {
+                limits.max_header_bytes =
+                    parse_limit_usize(parser.value("--max-header-bytes")?, "max_header_bytes")?
+            }
+            "--max-wire-bytes" => {
+                limits.max_wire_bytes =
+                    parse_limit_usize(parser.value("--max-wire-bytes")?, "max_wire_bytes")?
+            }
+            "--max-uncompressed-bytes" => {
+                limits.max_uncompressed_bytes = parse_limit_usize(
+                    parser.value("--max-uncompressed-bytes")?,
+                    "max_uncompressed_bytes",
+                )?
+            }
+            "--max-active" => {
+                limits.max_active = parse_limit_usize(parser.value("--max-active")?, "max_active")?
+            }
+            "--max-queued" => {
+                limits.max_queued = parse_limit_usize(parser.value("--max-queued")?, "max_queued")?
+            }
+            "--max-budget-bytes" => {
+                limits.global_budget_bytes =
+                    parse_limit_usize(parser.value("--max-budget-bytes")?, "max_budget_bytes")?
+            }
+            "--deadline-ms" => {
+                limits.deadline_ms = parser
+                    .value("--deadline-ms")?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or(TraceError::InvalidConfig("deadline_ms"))?
+            }
+            "--max-records" => {
+                limits.max_records =
+                    parse_limit_usize(parser.value("--max-records")?, "max_records")?
+            }
+            "--max-attrs" => {
+                limits.max_attrs = parse_limit_usize(parser.value("--max-attrs")?, "max_attrs")?
+            }
+            "--max-string-bytes" => {
+                limits.max_string_bytes =
+                    parse_limit_usize(parser.value("--max-string-bytes")?, "max_string_bytes")?
+            }
+            "--max-depth" => {
+                limits.max_depth = parse_limit_usize(parser.value("--max-depth")?, "max_depth")?
+            }
+            "--max-response-bytes" => {
+                limits.max_response_bytes =
+                    parse_limit_usize(parser.value("--max-response-bytes")?, "max_response_bytes")?
+            }
+            "--local-trusted" => {
+                return Err(TraceError::Usage(
+                    "local-trusted opt-out requires PM acceptance and is not enabled",
+                ))
+            }
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    let default_pair = match (default_project, default_repository) {
+        (None, None) => None,
+        (Some(project), Some(repository)) => Some((project, repository)),
+        _ => {
+            return Err(TraceError::InvalidConfig(
+                "default project and repository must be provided together",
+            ))
+        }
+    };
+    let state_dir = parse_state_dir(state_dir);
+    let allow = AllowConfig::load(&state_dir, &allow_flags, true)?;
+    let token = crate::otlp::load_token(&state_dir)?;
+    let config = crate::otlp::ServerConfig::new(
+        state_dir,
+        allow,
+        token.to_vec(),
+        default_pair,
+        limits,
+        bind_host,
+    );
+    config.validate()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| TraceError::Io)?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind((config.bind_host.as_str(), port))
+            .await
+            .map_err(|_| TraceError::Io)?;
+        let local = listener.local_addr().map_err(|_| TraceError::Io)?;
+        let output = json!({"listening": format!("{}:{}", config.bind_host, local.port())});
+        println!("{}", canonical_json(&output)?);
+        crate::otlp::serve(listener, config).await
+    })
 }
 
 pub fn run_main() -> i32 {

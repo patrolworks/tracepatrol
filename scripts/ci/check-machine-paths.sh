@@ -40,7 +40,7 @@ while IFS= read -r -d '' file; do
             while IFS= read -r line; do report "machine path" "$display" "$line"; done <<< "$matches"
         fi
     fi
-done < <(find . \( -path './.git' -o -path './target' \) -prune -o -type f -print0)
+done < <(find . \( -path './.git' -o -path './target' -o -path './scripts/gen/target' \) -prune -o -type f -print0)
 
 if [ "$scanned" -eq 0 ]; then
     echo "machine paths: no text file scanned" >&2
