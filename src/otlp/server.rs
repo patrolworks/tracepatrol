@@ -1,6 +1,7 @@
 //! Local loopback-only OTLP/HTTP receiver with mandatory local bearer token,
 //! pre-auth queue/budget limits, bounded gzip, JSON/protobuf decoding and trace/1 persistence.
 
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::Read;
@@ -29,10 +30,15 @@ use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::AllowConfig;
+use crate::correlation::{
+    context_to_json, header_key, is_context_key, normalize_json_attr_context,
+    normalize_string_context, resolve_layers, ContextValue, CONTEXT_KEYS,
+};
 use crate::error::TraceError;
 use crate::fsutil::{
     ensure_private_file, set_file_0600, validate_managed_file, validate_state_dir,
 };
+use crate::otlp::model::ContextLayer;
 use crate::store::Writer;
 
 use super::generated::opentelemetry::proto::collector::logs::v1::{
@@ -47,6 +53,9 @@ use super::generated::opentelemetry::proto::collector::trace::v1::{
 use super::json;
 use super::model::*;
 use super::proto;
+use crate::json::parse_strict;
+use crate::trace1::{normalize_value as normalize_trace_value, IngestMode};
+use serde_json::Value;
 
 pub const TOKEN_FILE: &str = "auth.token";
 
@@ -635,6 +644,25 @@ fn success_response(media: MediaType, body: Vec<u8>) -> Response<Full<Bytes>> {
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
+fn parse_context_headers(headers: &HeaderMap) -> ContextLayer {
+    let mut layer: ContextLayer = BTreeMap::new();
+    for name in headers.keys() {
+        if let Some(key) = header_key(name.as_str()) {
+            let values: Vec<&HeaderValue> = headers.get_all(name).iter().collect();
+            let value = if values.len() == 1 {
+                values[0]
+                    .to_str()
+                    .ok()
+                    .and_then(|text| normalize_string_context(key, text))
+            } else {
+                None
+            };
+            layer.insert(key.to_string(), value);
+        }
+    }
+    layer
+}
+
 fn parse_header_pair(
     headers: &HeaderMap,
     allow: &AllowConfig,
@@ -657,13 +685,299 @@ fn parse_header_pair(
     Ok(Some((project.to_string(), repository.to_string())))
 }
 
+fn is_ndjson_content_type(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .map(|value| value.trim() == "application/x-ndjson")
+        .unwrap_or(false)
+}
+
+fn validate_trace_value_limits(
+    value: &serde_json::Value,
+    limits: &Limits,
+    depth: usize,
+) -> Result<(), NormalizeError> {
+    if depth > limits.max_depth {
+        return Err(NormalizeError);
+    }
+    match value {
+        serde_json::Value::String(text) => check_string(text, limits),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_trace_value_limits(item, limits, depth + 1)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                check_string(key, limits)?;
+                validate_trace_value_limits(child, limits, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn event_context_layer(value: &serde_json::Value) -> Result<ContextLayer, ()> {
+    let Some(obj) = value.as_object() else {
+        return Err(());
+    };
+    let mut layer: ContextLayer = BTreeMap::new();
+    if let Some(serde_json::Value::Object(attrs)) = obj.get("attributes") {
+        for (key, raw) in attrs {
+            if is_context_key(key) {
+                layer.insert(key.clone(), normalize_json_attr_context(key, raw));
+            }
+        }
+    }
+    for (field, key) in [
+        ("harness", "tracepatrol.harness"),
+        ("actor", "tracepatrol.actor"),
+    ] {
+        if let Some(raw) = obj.get(field) {
+            let normalized = raw
+                .as_str()
+                .and_then(|text| normalize_string_context(key, text));
+            match layer.get(key) {
+                Some(existing) => {
+                    if existing != &normalized {
+                        if existing.is_none() || normalized.is_none() {
+                            layer.insert(key.to_string(), None);
+                        } else {
+                            return Err(());
+                        }
+                    }
+                }
+                None => {
+                    layer.insert(key.to_string(), normalized);
+                }
+            }
+        }
+    }
+    Ok(layer)
+}
+
+fn apply_trace_context(
+    value: serde_json::Value,
+    header_context: &ContextLayer,
+) -> Result<serde_json::Value, ()> {
+    let event_layer = event_context_layer(&value)?;
+    let resolved = resolve_layers(&[&event_layer, header_context])?;
+    let serde_json::Value::Object(mut obj) = value else {
+        return Err(());
+    };
+    let had_attrs = obj.contains_key("attributes");
+    let mut attrs = match obj.remove("attributes") {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    for key in CONTEXT_KEYS {
+        attrs.remove(*key);
+    }
+    for (key, value) in &resolved {
+        match key.as_str() {
+            "tracepatrol.harness" => {
+                if let ContextValue::Text(harness) = value {
+                    obj.insert(
+                        "harness".to_string(),
+                        serde_json::Value::String(harness.clone()),
+                    );
+                }
+            }
+            "tracepatrol.actor" => {
+                if let ContextValue::Text(actor) = value {
+                    obj.insert(
+                        "actor".to_string(),
+                        serde_json::Value::String(actor.clone()),
+                    );
+                }
+            }
+            _ => {
+                attrs.insert(key.clone(), context_to_json(value));
+            }
+        }
+    }
+    obj.remove("harness");
+    obj.remove("actor");
+    if let Some(ContextValue::Text(harness)) = resolved.get("tracepatrol.harness") {
+        obj.insert(
+            "harness".to_string(),
+            serde_json::Value::String(harness.clone()),
+        );
+    }
+    if let Some(ContextValue::Text(actor)) = resolved.get("tracepatrol.actor") {
+        obj.insert(
+            "actor".to_string(),
+            serde_json::Value::String(actor.clone()),
+        );
+    }
+    if had_attrs || !attrs.is_empty() {
+        obj.insert("attributes".to_string(), serde_json::Value::Object(attrs));
+    }
+    Ok(serde_json::Value::Object(obj))
+}
+
+fn trace_counts_body(accepted: usize, duplicates: usize) -> Vec<u8> {
+    serde_json::json!({"accepted": accepted, "duplicates": duplicates})
+        .to_string()
+        .into_bytes()
+}
+
+async fn handle_trace_ndjson(
+    inner: Arc<Inner>,
+    payload: &[u8],
+    header_context: &ContextLayer,
+    deadline: Instant,
+) -> Result<Response<Full<Bytes>>, HttpError> {
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| bad_request(MediaType::Json, "invalid request"))?;
+    let mut events = Vec::new();
+    let mut line_count = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        line_count += 1;
+        if line_count > inner.limits.max_records {
+            return Err(bad_request(MediaType::Json, "request limit exceeded"));
+        }
+        let value = parse_strict(line.as_bytes())
+            .map_err(|_| bad_request(MediaType::Json, "invalid request"))?;
+        validate_trace_value_limits(&value, &inner.limits, 1)
+            .map_err(|_| bad_request(MediaType::Json, "request limit exceeded"))?;
+        if let Some(attrs) = value
+            .get("attributes")
+            .and_then(serde_json::Value::as_object)
+        {
+            if attrs.len() > inner.limits.max_attrs {
+                return Err(bad_request(MediaType::Json, "request limit exceeded"));
+            }
+        }
+        let value = apply_trace_context(value, header_context)
+            .map_err(|_| bad_request(MediaType::Json, "context conflict"))?;
+        let Value::Object(obj) = &value else {
+            return Err(bad_request(MediaType::Json, "invalid request"));
+        };
+        let project = obj
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let repository = obj
+            .get("repository")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let event = normalize_trace_value(
+            value,
+            &inner.allow,
+            IngestMode::Common,
+            Some((project.as_str(), repository.as_str())),
+        )
+        .map_err(|_| bad_request(MediaType::Json, "invalid trace event"))?;
+        events.push(event);
+    }
+    if events.is_empty() {
+        let body = trace_counts_body(0, 0);
+        if body.len() > inner.limits.max_response_bytes {
+            return Err(HttpError::new(
+                MediaType::Json,
+                StatusCode::SERVICE_UNAVAILABLE,
+                8,
+                "response too large",
+            )
+            .retry());
+        }
+        return Ok(success_response(MediaType::Json, body));
+    }
+    let max_body_len = (0..=events.len())
+        .map(|accepted| trace_counts_body(accepted, events.len() - accepted).len())
+        .max()
+        .unwrap_or(0);
+    if max_body_len > inner.limits.max_response_bytes {
+        return Err(HttpError::new(
+            MediaType::Json,
+            StatusCode::SERVICE_UNAVAILABLE,
+            8,
+            "response too large",
+        )
+        .retry());
+    }
+    if Instant::now() >= deadline {
+        return Err(HttpError::new(
+            MediaType::Json,
+            StatusCode::SERVICE_UNAVAILABLE,
+            14,
+            "deadline exceeded",
+        )
+        .retry());
+    }
+    let writer = Arc::clone(&inner.writer);
+    let events_for_writer = events;
+    let expected_lines = events_for_writer.len();
+    let storage_result = tokio::task::spawn_blocking(move || {
+        let mut writer = writer.lock().map_err(|_| TraceError::Database)?;
+        writer.ingest_batch_with_deadline(&events_for_writer, Some(deadline))
+    })
+    .await
+    .unwrap_or(Err(TraceError::Database));
+    match storage_result {
+        Ok(summary) => {
+            let accepted = summary.accepted + summary.merged;
+            let duplicates = summary.replayed;
+            if accepted + duplicates != expected_lines {
+                return Err(HttpError::new(
+                    MediaType::Json,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    14,
+                    "storage unavailable",
+                )
+                .retry());
+            }
+            Ok(success_response(
+                MediaType::Json,
+                trace_counts_body(accepted, duplicates),
+            ))
+        }
+        Err(TraceError::Timeout)
+        | Err(TraceError::StorageBusy)
+        | Err(TraceError::StorageFull)
+        | Err(TraceError::Locked)
+        | Err(TraceError::Database)
+        | Err(TraceError::Io)
+        | Err(TraceError::NotFound) => Err(HttpError::new(
+            MediaType::Json,
+            StatusCode::SERVICE_UNAVAILABLE,
+            14,
+            "storage unavailable",
+        )
+        .retry()),
+        Err(_) => Err(bad_request(MediaType::Json, "storage rejected request")),
+    }
+}
+
 async fn handle_inner(
     inner: Arc<Inner>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, HttpError> {
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
-    let media_hint = media_hint(&headers);
+    let path = parts.uri.path();
+    let trace_endpoint = path == "/v1/trace";
+    let media_hint = if trace_endpoint {
+        MediaType::Json
+    } else {
+        media_hint(&headers)
+    };
     if header_bytes(&headers) > inner.limits.max_header_bytes {
         return Err(HttpError::new(
             media_hint,
@@ -672,7 +986,6 @@ async fn handle_inner(
             "headers too large",
         ));
     }
-    let path = parts.uri.path();
     let method = parts.method;
     if path == "/healthz" || path == "/readyz" {
         if !valid_host(&headers, &inner.bind_host, inner.bind_port) {
@@ -711,18 +1024,22 @@ async fn handle_inner(
             .body(Full::new(Bytes::from_static(text.as_bytes())))
             .unwrap());
     }
-    let signal = match path {
-        "/v1/logs" => Signal::Logs,
-        "/v1/traces" => Signal::Traces,
-        "/v1/metrics" => Signal::Metrics,
-        _ => {
-            return Err(HttpError::new(
-                media_hint,
-                StatusCode::NOT_FOUND,
-                5,
-                "not found",
-            ))
-        }
+    let signal = if trace_endpoint {
+        None
+    } else {
+        Some(match path {
+            "/v1/logs" => Signal::Logs,
+            "/v1/traces" => Signal::Traces,
+            "/v1/metrics" => Signal::Metrics,
+            _ => {
+                return Err(HttpError::new(
+                    media_hint,
+                    StatusCode::NOT_FOUND,
+                    5,
+                    "not found",
+                ))
+            }
+        })
     };
     if method != Method::POST {
         return Err(HttpError::new(
@@ -792,14 +1109,26 @@ async fn handle_inner(
             "authentication required",
         ));
     }
-    let media = parse_media_type(&headers).ok_or_else(|| {
-        HttpError::new(
-            MediaType::Json,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            3,
-            "unsupported content type",
-        )
-    })?;
+    let media = if trace_endpoint {
+        if !is_ndjson_content_type(&headers) {
+            return Err(HttpError::new(
+                MediaType::Json,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                3,
+                "unsupported content type",
+            ));
+        }
+        MediaType::Json
+    } else {
+        parse_media_type(&headers).ok_or_else(|| {
+            HttpError::new(
+                MediaType::Json,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                3,
+                "unsupported content type",
+            )
+        })?
+    };
     let encoding = parse_content_encoding(&headers).map_err(|_| {
         HttpError::new(
             media,
@@ -812,8 +1141,15 @@ async fn handle_inner(
         .map_err(|error| HttpError { media, ..error })?;
     validate_transfer_encoding(&headers, content_length.is_some())
         .map_err(|error| HttpError { media, ..error })?;
-    let header_pair = parse_header_pair(&headers, &inner.allow)
-        .map_err(|_| bad_request(media, "invalid identification headers"))?;
+    let header_pair = if trace_endpoint {
+        None
+    } else {
+        Some(
+            parse_header_pair(&headers, &inner.allow)
+                .map_err(|_| bad_request(media, "invalid identification headers"))?,
+        )
+    };
+    let header_context = parse_context_headers(&headers);
 
     let reserved = content_length.unwrap_or(inner.limits.max_wire_bytes);
     let mut guard = BudgetGuard::new(Arc::clone(&inner.budget), reserved).ok_or_else(|| {
@@ -899,6 +1235,10 @@ async fn handle_inner(
         }
     };
 
+    if trace_endpoint {
+        return handle_trace_ndjson(Arc::clone(&inner), &payload, &header_context, deadline).await;
+    }
+    let signal = signal.ok_or_else(|| bad_request(media, "invalid request"))?;
     let request = match media {
         MediaType::Json => json::decode(signal, &payload, &inner.limits),
         MediaType::Protobuf => proto::decode(signal, &payload, &inner.limits),
@@ -909,8 +1249,9 @@ async fn handle_inner(
     let batch = normalize_request(
         request,
         &inner.allow,
-        header_pair.as_ref(),
+        header_pair.as_ref().and_then(|pair| pair.as_ref()),
         inner.default_pair.as_ref(),
+        &header_context,
     )
     .map_err(|_| bad_request(media, "invalid identification or record"))?;
     if !batch.had_records {

@@ -745,6 +745,15 @@ fn normalize_attribute_value(
             (config.is_allowed_session(text) && is_safe_admitted_value(text))
                 .then(|| Value::String(text.to_string()))
         }
+        "tracepatrol.card"
+        | "tracepatrol.issue"
+        | "tracepatrol.pr"
+        | "tracepatrol.step"
+        | "tracepatrol.run_id"
+        | "tracepatrol.token.type" => {
+            let normalized = crate::correlation::normalize_json_attr_context(key, value)?;
+            Some(crate::correlation::context_to_json(&normalized))
+        }
         _ => {
             let text = value.as_str()?;
             (config.is_allowed_name(text) && is_safe_admitted_value(text))

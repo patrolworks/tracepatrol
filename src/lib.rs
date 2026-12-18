@@ -4,6 +4,8 @@
 pub mod canonical;
 pub mod cli;
 pub mod config;
+pub mod correlation;
+pub mod emit;
 pub mod error;
 pub mod fsutil;
 pub mod ingest;

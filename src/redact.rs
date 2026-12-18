@@ -66,6 +66,12 @@ pub const ATTRIBUTE_KEYS: &[&str] = &[
     "tracepatrol.repository",
     "tracepatrol.terminal",
     "tracepatrol.session_id",
+    "tracepatrol.card",
+    "tracepatrol.issue",
+    "tracepatrol.pr",
+    "tracepatrol.step",
+    "tracepatrol.run_id",
+    "tracepatrol.token.type",
 ];
 
 pub fn is_allowed_attribute_key(key: &str) -> bool {
