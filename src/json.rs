@@ -144,6 +144,7 @@ mod tests {
         assert!(parse_strict_str(r#"{"a":Infinity}"#).is_err());
         assert!(parse_strict_str(r#"{"a":1e400}"#).is_err());
         assert!(parse_strict_str("{\"a\":\"bad\u{0001}char\"}").is_err());
+        assert!(parse_strict_str(r#"{"a":"bad\u0001char"}"#).is_err());
     }
 
     #[test]

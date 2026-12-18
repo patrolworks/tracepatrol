@@ -371,7 +371,7 @@ fn idempotency_span_dedup_merge_conflicts_and_scope() {
     assert_eq!(error_code(&out), "conflict");
 
     // Diverging duration/parent/name conflicts; identity scoped by project/repository.
-    let span_div = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"span","event_time":100,"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"dddddddddddddddd","duration_ms":1,"status":"unknown","name":"safe-span"}"#;
+    let span_div = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"span","event_time":100,"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"dddddddddddddddd","duration_ms":1,"status":"ok","name":"safe-span"}"#;
     let out = ingest_cli(&state, span_div, &["--allow-name", "safe-span"]);
     assert_eq!(error_code(&out), "conflict");
     let span_parent = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"span","event_time":100,"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"dddddddddddddddd","parent_span_id":"ffffffffffffffff","duration_ms":0,"status":"unknown","name":"safe-span"}"#;
@@ -584,7 +584,9 @@ fn cursor_prune_export_session_contract() {
     let mut writer2 = Writer::open(&state2).unwrap();
     writer2.ingest_batch(&build_events(3)).unwrap();
     let mut session = ExportSession::start(&state2, Filters::default(), 0, None, 1).unwrap();
+    let mut session_big = ExportSession::start(&state2, Filters::default(), 0, None, 10).unwrap();
     assert_eq!(session.high_water(), 3);
+    assert_eq!(session_big.high_water(), 3);
     let page1 = session.next_page().unwrap();
     assert_eq!(page1[0].seq, 1);
     writer2.ingest_batch(&build_events_range(10, 1)).unwrap(); // seq 4 after H fixed
@@ -594,6 +596,14 @@ fn cursor_prune_export_session_contract() {
     assert_eq!(page3[0].seq, 3);
     assert!(session.is_finished());
     assert!(session.next_page().unwrap().is_empty());
+    let big_page = session_big.next_page().unwrap();
+    assert_eq!(
+        big_page.len(),
+        3,
+        "initial high-water H must exclude later seq 4"
+    );
+    assert_eq!(big_page.last().unwrap().seq, 3);
+    assert!(session_big.is_finished());
     // New session sees seq 4.
     let mut session2 = ExportSession::start(&state2, Filters::default(), 3, None, 10).unwrap();
     let page = session2.next_page().unwrap();
@@ -719,6 +729,11 @@ fn metric_schema_validation_and_canonical_hash_inputs() {
     assert!(
         normalize(&base.replace("\"instrument\":\"gauge\"", "\"instrument\":\"sum\"")).is_err()
     );
+    assert!(normalize(&base.replace(
+        "\"instrument\":\"gauge\"",
+        "\"instrument\":\"sum\",\"temporality\":\"delta\""
+    ))
+    .is_err());
     let sum = base.replace(
         "\"instrument\":\"gauge\"",
         "\"instrument\":\"sum\",\"temporality\":\"delta\",\"is_monotonic\":false",
@@ -861,4 +876,96 @@ fn attributes_allowlists_and_links_and_ids() {
     .unwrap();
     assert!(event.session_id.is_none());
     assert!(event.terminal.is_none());
+}
+
+#[test]
+fn filters_scope_by_project_repository_and_kind() {
+    let dir = TestDir::new("filters-scope");
+    let state = dir.state_dir();
+    write_allowed_pairs(
+        &state,
+        &[
+            "patrolworks:tracepatrol",
+            "patrolworks:patrol",
+            "other:otherrepo",
+        ],
+    );
+    let events = [
+        r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":1,"id":"a1000001"}"#,
+        r#"{"schema":"trace/1","project":"patrolworks","repository":"patrol","kind":"log","event_time":2,"id":"a1000002"}"#,
+        r#"{"schema":"trace/1","project":"other","repository":"otherrepo","kind":"log","event_time":3,"id":"a1000003"}"#,
+    ];
+    for line in events {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let output = run_bin(
+            &[
+                "ingest",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--project",
+                value["project"].as_str().unwrap(),
+                "--repository",
+                value["repository"].as_str().unwrap(),
+                "--allow-pair",
+                &format!(
+                    "{}:{}",
+                    value["project"].as_str().unwrap(),
+                    value["repository"].as_str().unwrap()
+                ),
+            ],
+            line.as_bytes(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let by_project = run_ok(
+        &[
+            "query",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+        ],
+        b"",
+    );
+    assert_eq!(json_lines(&by_project).len(), 2);
+    let by_repository = run_ok(
+        &[
+            "query",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--repository",
+            "patrol",
+        ],
+        b"",
+    );
+    assert_eq!(json_lines(&by_repository).len(), 1);
+    assert_eq!(json_lines(&by_repository)[0]["project"], "patrolworks");
+    let by_both = run_ok(
+        &[
+            "tail",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "other",
+            "--repository",
+            "otherrepo",
+        ],
+        b"",
+    );
+    assert_eq!(json_lines(&by_both).len(), 1);
+    let by_kind = run_ok(
+        &[
+            "export",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--kind",
+            "span",
+        ],
+        b"",
+    );
+    assert!(by_kind.trim().is_empty());
 }
