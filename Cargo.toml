@@ -1,0 +1,26 @@
+[package]
+name = "tracepatrol"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone local-first trace/1 telemetry store and CLI"
+publish = false
+
+[workspace]
+members = ["."]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+thiserror = "=2.0.21"
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+getrandom = "=0.4.4"

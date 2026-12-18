@@ -1,0 +1,583 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::canonical::canonical_json;
+use crate::config::{AllowConfig, CliAllowFlags};
+use crate::error::TraceError;
+use crate::fsutil::FILE_MODE;
+use crate::ingest::normalize_batch;
+use crate::store::{
+    DoctorReport, ExportSession, Filters, PruneOptions, Reader, Writer, DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+};
+use crate::trace1::{IngestMode, Kind};
+
+const USAGE: &str = "\
+tracepatrol — standalone local trace/1 telemetry store
+
+USAGE:
+  tracepatrol ingest --state-dir DIR --project P --repository R [--allow-pair P:R]... \\
+      [--allow-session ID]... [--allow-terminal ID]... [--allow-name NAME]... \\
+      [--from-export] [FILE|-]
+  tracepatrol query --state-dir DIR [--project P] [--repository R] [--kind log|span|metric] \\
+      [--cursor SEQ] [--store-id ID] [--limit N]
+  tracepatrol tail  --state-dir DIR [--project P] [--repository R] [--kind log|span|metric] \\
+      [--cursor SEQ] [--store-id ID] [--limit N]
+  tracepatrol export --state-dir DIR [--project P] [--repository R] [--kind log|span|metric] \\
+      [--cursor SEQ] [--store-id ID] [--limit N] [--output FILE]
+  tracepatrol prune --state-dir DIR (--older-than-seconds N | --max-bytes N | --prefix-seq N) \\
+      [--dry-run]
+  tracepatrol cursor --state-dir DIR [--store-id ID] [--seq SEQ]
+  tracepatrol doctor --state-dir DIR
+  tracepatrol --version | --help
+
+Defaults: --state-dir $HOME/.local/share/tracepatrol; query/tail/export limit 200 (max 1000).
+Prune is global and prefix-only by seq; filters apply only to query/tail/export.
+";
+
+pub fn run(args: Vec<String>) -> Result<(), TraceError> {
+    let mut iter = args.into_iter();
+    let Some(command) = iter.next() else {
+        return Err(TraceError::Usage("missing command"));
+    };
+    let rest: Vec<String> = expand_equals(iter.collect());
+    match command.as_str() {
+        "--help" | "-h" | "help" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("tracepatrol {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "ingest" => cmd_ingest(rest),
+        "query" => cmd_query_or_tail(rest, false),
+        "tail" => cmd_query_or_tail(rest, true),
+        "export" => cmd_export(rest),
+        "prune" => cmd_prune(rest),
+        "cursor" => cmd_cursor(rest),
+        "doctor" => cmd_doctor(rest),
+        _ => Err(TraceError::Usage("unknown command")),
+    }
+}
+
+fn expand_equals(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        if arg.starts_with("--") && arg.contains('=') {
+            if let Some((key, value)) = arg.split_once('=') {
+                out.push(key.to_string());
+                out.push(value.to_string());
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
+struct OptionParser {
+    args: Vec<String>,
+    index: usize,
+}
+
+impl OptionParser {
+    fn new(args: Vec<String>) -> Self {
+        Self { args, index: 0 }
+    }
+
+    fn next(&mut self) -> Result<Option<String>, TraceError> {
+        if self.index >= self.args.len() {
+            return Ok(None);
+        }
+        let arg = self.args[self.index].clone();
+        self.index += 1;
+        Ok(Some(arg))
+    }
+
+    fn value(&mut self, _name: &str) -> Result<String, TraceError> {
+        let value = self
+            .next()?
+            .ok_or(TraceError::Usage("missing option value"))?;
+        if value.is_empty() {
+            Err(TraceError::Usage("empty option value"))
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+fn parse_state_dir(value: Option<String>) -> PathBuf {
+    if let Some(path) = value {
+        return PathBuf::from(path);
+    }
+    let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".local/share/tracepatrol")
+}
+
+fn parse_u64_value(value: &str, field: &'static str) -> Result<u64, TraceError> {
+    value
+        .parse::<u64>()
+        .map_err(|_| TraceError::InvalidField(field))
+}
+
+fn parse_usize_limit(value: Option<String>, default: usize) -> Result<usize, TraceError> {
+    let limit = match value {
+        Some(raw) => parse_u64_value(&raw, "limit")? as usize,
+        None => default,
+    };
+    if limit == 0 || limit > MAX_PAGE_LIMIT {
+        return Err(TraceError::Usage("limit must be 1..=1000"));
+    }
+    Ok(limit)
+}
+
+fn parse_kind(value: Option<String>) -> Result<Option<Kind>, TraceError> {
+    match value {
+        None => Ok(None),
+        Some(text) => match text.as_str() {
+            "log" => Ok(Some(Kind::Log)),
+            "span" => Ok(Some(Kind::Span)),
+            "metric" => Ok(Some(Kind::Metric)),
+            _ => Err(TraceError::Usage("kind must be log|span|metric")),
+        },
+    }
+}
+
+fn parse_filters(
+    project: Option<String>,
+    repository: Option<String>,
+    kind_text: Option<String>,
+) -> Result<Filters, TraceError> {
+    if let Some(value) = &project {
+        crate::config::validate_slug(value)?;
+    }
+    if let Some(value) = &repository {
+        crate::config::validate_slug(value)?;
+    }
+    Ok(Filters {
+        project,
+        repository,
+        kind: parse_kind(kind_text)?,
+    })
+}
+
+#[derive(Default)]
+struct QueryFlags {
+    state_dir: Option<String>,
+    project: Option<String>,
+    repository: Option<String>,
+    kind: Option<String>,
+    cursor: Option<String>,
+    store_id: Option<String>,
+    limit: Option<String>,
+    output: Option<String>,
+}
+
+fn parse_query_flags(args: Vec<String>, allow_output: bool) -> Result<QueryFlags, TraceError> {
+    let mut flags = QueryFlags::default();
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => flags.state_dir = Some(parser.value("--state-dir")?),
+            "--project" => flags.project = Some(parser.value("--project")?),
+            "--repository" => flags.repository = Some(parser.value("--repository")?),
+            "--kind" => flags.kind = Some(parser.value("--kind")?),
+            "--cursor" => flags.cursor = Some(parser.value("--cursor")?),
+            "--store-id" => flags.store_id = Some(parser.value("--store-id")?),
+            "--limit" => flags.limit = Some(parser.value("--limit")?),
+            "--output" if allow_output => flags.output = Some(parser.value("--output")?),
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    Ok(flags)
+}
+
+fn print_events(events: &[crate::store::StoredEvent], store_id: &str) -> Result<(), TraceError> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    for stored in events {
+        let value = stored
+            .event
+            .export_value(store_id, stored.seq, stored.observed_at)?;
+        let line = canonical_json(&value)?;
+        writeln!(lock, "{line}").map_err(|_| TraceError::Io)?;
+    }
+    Ok(())
+}
+
+fn cmd_ingest(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut repository: Option<String> = None;
+    let mut flags = CliAllowFlags::default();
+    let mut from_export = false;
+    let mut input_path: Option<String> = None;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--project" => project = Some(parser.value("--project")?),
+            "--repository" => repository = Some(parser.value("--repository")?),
+            "--allow-pair" => flags.pairs.push(parser.value("--allow-pair")?),
+            "--allow-session" => flags.sessions.push(parser.value("--allow-session")?),
+            "--allow-terminal" => flags.terminals.push(parser.value("--allow-terminal")?),
+            "--allow-name" => flags.names.push(parser.value("--allow-name")?),
+            "--from-export" => from_export = true,
+            other if other.starts_with('-') && other != "-" => {
+                return Err(TraceError::Usage("unknown option"))
+            }
+            other => {
+                if input_path.is_some() {
+                    return Err(TraceError::Usage("too many input files"));
+                }
+                input_path = Some(other.to_string());
+            }
+        }
+    }
+    let state_dir = parse_state_dir(state_dir);
+    let config = AllowConfig::load(&state_dir, &flags, true)?;
+    let pair = match (project.as_deref(), repository.as_deref()) {
+        (Some(p), Some(r)) => {
+            crate::config::validate_slug(p)?;
+            crate::config::validate_slug(r)?;
+            Some((p, r))
+        }
+        (None, None) if from_export => None,
+        (None, None) => return Err(TraceError::Usage("--project and --repository are required")),
+        _ => {
+            return Err(TraceError::Usage(
+                "--project and --repository must be provided together",
+            ))
+        }
+    };
+    let input = read_input(input_path.as_deref(), &state_dir)?;
+    let mode = if from_export {
+        IngestMode::FromExport
+    } else {
+        IngestMode::Common
+    };
+    let events = normalize_batch(&input, &config, mode, pair)?;
+    let mut writer = Writer::open(&state_dir)?;
+    let summary = writer.ingest_batch(&events)?;
+    let meta = writer.meta()?;
+    let output = json!({
+        "accepted": summary.accepted,
+        "replayed": summary.replayed,
+        "merged": summary.merged,
+        "store_id": meta.store_id,
+        "next_seq": meta.next_seq,
+    });
+    println!("{}", canonical_json(&output)?);
+    Ok(())
+}
+
+fn read_input(path: Option<&str>, state_dir: &Path) -> Result<Vec<u8>, TraceError> {
+    match path {
+        None | Some("-") => {
+            let mut buffer = Vec::new();
+            io::stdin()
+                .read_to_end(&mut buffer)
+                .map_err(|_| TraceError::Io)?;
+            Ok(buffer)
+        }
+        Some(raw) => {
+            let path = Path::new(raw);
+            ensure_not_protected(path, state_dir)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(TraceError::Rejected("input must be a regular file"));
+            }
+            fs::read(path).map_err(|_| TraceError::Io)
+        }
+    }
+}
+
+fn cmd_query_or_tail(args: Vec<String>, _tail: bool) -> Result<(), TraceError> {
+    let flags = parse_query_flags(args, false)?;
+    let state_dir = parse_state_dir(flags.state_dir);
+    let filters = parse_filters(flags.project, flags.repository, flags.kind)?;
+    let cursor = match flags.cursor {
+        Some(raw) => parse_u64_value(&raw, "cursor")?,
+        None => 0,
+    };
+    let limit = parse_usize_limit(flags.limit, DEFAULT_PAGE_LIMIT)?;
+    let reader = Reader::open(&state_dir)?;
+    let meta = reader.meta()?;
+    let events = reader.query(cursor, flags.store_id.as_deref(), &filters, limit, None)?;
+    print_events(&events, &meta.store_id)
+}
+
+fn cmd_export(args: Vec<String>) -> Result<(), TraceError> {
+    let flags = parse_query_flags(args, true)?;
+    let state_dir = parse_state_dir(flags.state_dir);
+    let filters = parse_filters(flags.project, flags.repository, flags.kind)?;
+    let cursor = match flags.cursor {
+        Some(raw) => parse_u64_value(&raw, "cursor")?,
+        None => 0,
+    };
+    let requested_limit = match flags.limit {
+        Some(raw) => {
+            let value = parse_u64_value(&raw, "limit")? as usize;
+            if value == 0 || value > MAX_PAGE_LIMIT {
+                return Err(TraceError::Usage("limit must be 1..=1000"));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    let page_size = requested_limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+    let mut session = ExportSession::start(
+        &state_dir,
+        filters,
+        cursor,
+        flags.store_id.as_deref(),
+        page_size,
+    )?;
+    let store_id = session.store_id().to_string();
+    if let Some(raw) = &flags.output {
+        let path = Path::new(raw);
+        ensure_not_protected(path, &state_dir)?;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(TraceError::Rejected("output must be a regular file"));
+                }
+                if meta.nlink() != 1 {
+                    return Err(TraceError::Rejected("output must not be hardlinked"));
+                }
+                Some(meta)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(TraceError::Io),
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .open(path)
+            .map_err(|_| TraceError::Io)?;
+        let _ = meta;
+        let mut permissions = file.metadata().map_err(|_| TraceError::Io)?.permissions();
+        permissions.set_mode(FILE_MODE);
+        file.set_permissions(permissions)
+            .map_err(|_| TraceError::Io)?;
+        let mut emitted = 0usize;
+        loop {
+            let page = session.next_page()?;
+            if page.is_empty() {
+                break;
+            }
+            for stored in &page {
+                let value = stored
+                    .event
+                    .export_value(&store_id, stored.seq, stored.observed_at)?;
+                let line = canonical_json(&value)?;
+                writeln!(file, "{line}").map_err(|_| TraceError::Io)?;
+                emitted += 1;
+            }
+            if requested_limit.is_some_and(|limit| emitted >= limit) {
+                break;
+            }
+            if session.is_finished() {
+                break;
+            }
+        }
+        file.flush().map_err(|_| TraceError::Io)?;
+    } else {
+        let mut emitted = 0usize;
+        loop {
+            let page = session.next_page()?;
+            if page.is_empty() {
+                break;
+            }
+            print_events(&page, &store_id)?;
+            emitted += page.len();
+            if requested_limit.is_some_and(|limit| emitted >= limit) {
+                break;
+            }
+            if session.is_finished() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_prune(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut options = PruneOptions::default();
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--older-than-seconds" => {
+                options.older_than_seconds = Some(parse_u64_value(
+                    &parser.value("--older-than-seconds")?,
+                    "older_than_seconds",
+                )?)
+            }
+            "--max-bytes" => {
+                options.max_bytes =
+                    Some(parse_u64_value(&parser.value("--max-bytes")?, "max_bytes")?)
+            }
+            "--prefix-seq" | "--before-seq" => {
+                options.prefix_seq = Some(parse_u64_value(
+                    &parser.value("--prefix-seq")?,
+                    "prefix_seq",
+                )?)
+            }
+            "--dry-run" => options.dry_run = true,
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    let state_dir = parse_state_dir(state_dir);
+    let mut writer = Writer::open(&state_dir)?;
+    let summary = writer.prune(&options)?;
+    let output = json!({
+        "dry_run": summary.dry_run,
+        "deleted": summary.deleted,
+        "deleted_bytes": summary.deleted_bytes,
+        "store_id": summary.store_id,
+        "next_seq": summary.next_seq,
+        "last_pruned_seq": summary.last_pruned_seq,
+        "min_available_seq": summary.min_available_seq,
+    });
+    println!("{}", canonical_json(&output)?);
+    Ok(())
+}
+
+fn cmd_cursor(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut store_id: Option<String> = None;
+    let mut seq: Option<String> = None;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--store-id" => store_id = Some(parser.value("--store-id")?),
+            "--seq" => seq = Some(parser.value("--seq")?),
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    let state_dir = parse_state_dir(state_dir);
+    let reader = Reader::open(&state_dir)?;
+    let seq_value = match seq {
+        Some(raw) => Some(parse_u64_value(&raw, "seq")?),
+        None => None,
+    };
+    let (meta, validated) = reader.validate_cursor(store_id.as_deref(), seq_value)?;
+    let current = validated.unwrap_or_else(|| meta.next_seq.saturating_sub(1));
+    let output = json!({
+        "store_id": meta.store_id,
+        "seq": current,
+        "next_seq": meta.next_seq,
+        "last_pruned_seq": meta.last_pruned_seq,
+        "min_available_seq": meta.min_available_seq,
+    });
+    println!("{}", canonical_json(&output)?);
+    Ok(())
+}
+
+fn cmd_doctor(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            _ => return Err(TraceError::Usage("unknown option")),
+        }
+    }
+    let state_dir = parse_state_dir(state_dir);
+    let report = Reader::doctor(&state_dir)?;
+    let output = doctor_json(&report);
+    println!("{}", canonical_json(&output)?);
+    Ok(())
+}
+
+fn doctor_json(report: &DoctorReport) -> Value {
+    json!({
+        "ok": report.ok,
+        "schema_version": report.schema_version,
+        "store_id": report.store_id,
+        "next_seq": report.next_seq,
+        "last_pruned_seq": report.last_pruned_seq,
+        "min_available_seq": report.min_available_seq,
+        "wal_budget_bytes": report.wal_budget_bytes,
+        "writer_locked": report.writer_locked,
+    })
+}
+
+fn protected_paths(state_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        state_dir.to_path_buf(),
+        state_dir.join("trace.db"),
+        state_dir.join("trace.db-wal"),
+        state_dir.join("trace.db-shm"),
+        state_dir.join("writer.lock"),
+    ]
+}
+
+fn ensure_not_protected(target: &Path, state_dir: &Path) -> Result<(), TraceError> {
+    let canonical_state = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+            let canonical_parent =
+                fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canonical_parent.join(name)
+        } else {
+            target.to_path_buf()
+        }
+    });
+    if canonical_target == canonical_state {
+        return Err(TraceError::Rejected(
+            "destination coincides with state directory",
+        ));
+    }
+    let target_meta = fs::symlink_metadata(target).ok();
+    for protected in protected_paths(state_dir) {
+        let canonical_protected =
+            fs::canonicalize(&protected).unwrap_or_else(|_| protected.clone());
+        if canonical_target == canonical_protected {
+            return Err(TraceError::Rejected(
+                "destination coincides with protected state path",
+            ));
+        }
+        if let (Some(target_meta), Ok(protected_meta)) =
+            (&target_meta, fs::symlink_metadata(&protected))
+        {
+            if target_meta.dev() == protected_meta.dev()
+                && target_meta.ino() == protected_meta.ino()
+            {
+                return Err(TraceError::Rejected(
+                    "destination aliases protected state file",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(args) {
+        Ok(()) => 0,
+        Err(error) => {
+            let value = json!({
+                "error": {
+                    "code": error.code(),
+                    "message": error.message(),
+                }
+            });
+            let text = canonical_json(&value)
+                .unwrap_or_else(|_| "{\"error\":{\"code\":\"internal\"}}".into());
+            let _ = writeln!(io::stderr(), "{text}");
+            1
+        }
+    }
+}
