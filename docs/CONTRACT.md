@@ -234,10 +234,21 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   via Zeroizing (never argv/inherited env/log/Debug/stdout), sending to loopback `POST /v1/trace`
   (`--url`, default `http://127.0.0.1:4318/v1/trace`, literal loopback only). Accepts a JSON
   event or JSONL via stdin/file; requires `--project`/`--repository` and `--allow-pair`/config;
-  always generates a fresh CSPRNG 16-byte/32-hex `id` per event BEFORE the first attempt and
-  preserves the exact body/id across bounded retries (`--timeout-ms`, `--retries`, capped attempts);
-  no automatic retry without id; lost ack retry yields `duplicates:1`. Accepts
+  generates a fresh CSPRNG 16-byte/32-hex `id` per event BEFORE the first attempt when the caller
+  id is absent/invalid and preserves a valid caller id (1..=128 hex or canonical UUID); preserves
+  the exact body/id across bounded retries (`--timeout-ms` total deadline per attempt, `--retries`,
+  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s); no automatic
+  retry without id; lost ack retry yields `duplicates:1`. Accepts
   harness/actor/outcome and correlation attrs (`--card/--issue/--pr/--step/--token-type`), public
   `run_id` via `--run-id` or `TRACEPATROL_RUN_ID` (never raw session id). Delivery timeout/error/
-  skip never blocks long or changes the caller flow exit code (emit exits 0); token/secrets never
-  appear in argv/env/log/Debug/stdout/echo. Token missing/loose file is a sanitized error.
+  skip never blocks long or changes the caller flow exit code (emit exits 0). Local unavailability
+  (missing/removed/unreadable state dir, auth.token or allowed_pairs, or pair not allowed) is a
+  skip with sanitized typed error JSON on stderr (no value/secret echo) and exit 0; only
+  usage/flag errors (unknown/missing/invalid flags or endpoint) return non-zero. Token/secrets
+  never appear in argv/env/log/Debug/stdout/echo. Defaults keep local port 4318; the R6.2.3 pilot
+  MUST pass explicit non-4318 `--port` on serve and `--url` on emit.
+- **Allowlist-widening compatibility:** events containing the new typed correlation keys get a
+  new canonical hash on R6.2.1 (they were dropped under R6.1); an old-main stored event carrying
+  `tracepatrol.card` etc. (if one ever existed) would replay as a conflict under R6.2.1. No such
+  events existed in real operation because the keys were not persisted; schema version/checksum
+  is unchanged and events without new keys replay/export with identical hash.

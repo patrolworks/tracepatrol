@@ -257,12 +257,15 @@ license notices and dependency policy.
   whole batch; response-size checked before commit; never 4xx/503 after commit.
 - `tracepatrol emit --state-dir DIR --project P --repository R --allow-pair P:R --url URL`
   reads `auth.token` 0600 directly in-process (never argv/env/log/stdout), accepts event/JSONL via
-  stdin or file, always generates a fresh CSPRNG 32-hex event `id` before the first attempt and
-  preserves the same id across bounded retries/timeout (`--timeout-ms`, `--retries`); timeout/
-  error/skip never changes caller exit code (exits 0). Missing/unreadable state dir/auth.token/
-  allowed_pairs or a pair outside config is a skip with sanitized typed error JSON on stderr and
-  exit 0; only usage/flag errors return non-zero. Correlate via `--harness/--actor/--outcome/
-  --card/--issue/--pr/--step/--token-type` and public `run_id` via `--run-id` or public
-  `TRACEPATROL_RUN_ID`. Native OTLP card/pr correlation is limited to session-start resource
-  attrs; mid-session changes use `run_id` plus emitted flow events. R6.2.2 adapters/wrappers and
-  R6.2.3 pilot are separate cards.
+  stdin or file, preserves a valid caller hex/UUID event `id` and generates CSPRNG 16B/32hex only
+  when absent/invalid before attempt 1; preserves same id/body across bounded retries with
+  ~100ms x attempt backoff (Retry-After capped 1s) and total per-attempt deadline (`--timeout-ms`,
+  `--retries`). Timeout/error/skip never changes caller exit code (exits 0). Missing/unreadable
+  state dir/auth.token/allowed_pairs or pair outside config is a skip with sanitized typed error
+  JSON on stderr and exit 0; only usage/flag errors return non-zero. Correlate via
+  `--harness/--actor/--outcome/--card/--issue/--pr/--step/--token-type` and public `run_id` via
+  `--run-id` or public `TRACEPATROL_RUN_ID`. Pilot must use explicit non-4318 `--port`/`--url`.
+  Native OTLP card/pr correlation is limited to session-start resource attrs; mid-session changes
+  use `run_id` plus emitted flow events. Allowlist widening changes hash only for events with new
+  keys (none existed in real old stores; schema/hash/export for old events unchanged). R6.2.2
+  adapters/wrappers and R6.2.3 pilot are separate cards.

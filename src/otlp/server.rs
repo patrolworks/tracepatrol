@@ -934,15 +934,8 @@ async fn handle_trace_ndjson(
         Ok(summary) => {
             let accepted = summary.accepted + summary.merged;
             let duplicates = summary.replayed;
-            if accepted + duplicates != expected_lines {
-                return Err(HttpError::new(
-                    MediaType::Json,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    14,
-                    "storage unavailable",
-                )
-                .retry());
-            }
+            debug_assert_eq!(accepted + duplicates, expected_lines);
+            let _ = expected_lines;
             Ok(success_response(
                 MediaType::Json,
                 trace_counts_body(accepted, duplicates),

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
@@ -90,6 +90,23 @@ fn insert_event_context(attrs: &mut Map<String, Value>, key: &str, raw: Option<&
     }
 }
 
+fn valid_caller_event_id(value: &str) -> bool {
+    if (1..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return true;
+    }
+    if value.len() == 36 {
+        let groups: Vec<&str> = value.split('-').collect();
+        return groups.len() == 5
+            && groups
+                .iter()
+                .zip([8usize, 4, 4, 4, 12])
+                .all(|(group, len)| {
+                    group.len() == len && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+    }
+    false
+}
+
 /// Enrich one event with CSPRNG id, project/repository and public correlation context.
 /// Invalid optional values are dropped without echo; id is always regenerated before attempt 1.
 pub fn prepare_event(
@@ -122,7 +139,11 @@ pub fn prepare_event(
             ))
         }
     }
-    obj.insert("id".to_string(), Value::String(generate_event_id()?));
+    let id = match obj.get("id") {
+        Some(Value::String(existing)) if valid_caller_event_id(existing) => existing.clone(),
+        _ => generate_event_id()?,
+    };
+    obj.insert("id".to_string(), Value::String(id));
     if let Some(harness) = &context.harness {
         if let Some(mapped) = map_harness(harness) {
             obj.insert("harness".to_string(), Value::String(mapped.to_string()));
@@ -205,7 +226,8 @@ fn post_once(
     token: &[u8],
     body: &[u8],
     timeout: Duration,
-) -> Result<(u16, String), TraceError> {
+) -> Result<(u16, Option<u64>, String), TraceError> {
+    let deadline = Instant::now() + timeout;
     let address: SocketAddr = if host == "::1" {
         format!("[::1]:{port}")
             .parse()
@@ -216,11 +238,12 @@ fn post_once(
             .map_err(|_| TraceError::InvalidConfig("invalid endpoint"))?
     };
     let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(|_| TraceError::Io)?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(TraceError::Io)?;
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| TraceError::Io)?;
-    stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(remaining))
         .map_err(|_| TraceError::Io)?;
     let request = build_request(host, port, token, body);
     stream.write_all(&request).map_err(|_| TraceError::Io)?;
@@ -229,6 +252,13 @@ fn post_once(
     let mut response = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(TraceError::Io)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| TraceError::Io)?;
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => response.extend_from_slice(&buffer[..read]),
@@ -239,13 +269,33 @@ fn post_once(
         return Err(TraceError::Io);
     };
     let head = String::from_utf8_lossy(&response[..split]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or(TraceError::Io)?;
-    Ok((status, response_body(&response)))
+    let mut status = None;
+    let mut retry_after_ms = None;
+    for line in head.lines() {
+        if status.is_none() {
+            status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok());
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("retry-after") {
+                retry_after_ms = value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|seconds| seconds.saturating_mul(1000));
+            }
+        }
+    }
+    let status = status.ok_or(TraceError::Io)?;
+    Ok((status, retry_after_ms, response_body(&response)))
+}
+
+fn retry_backoff_ms(attempt: usize, retry_after_ms: Option<u64>) -> u64 {
+    let base = 100u64.saturating_mul(attempt as u64);
+    base.max(retry_after_ms.unwrap_or(0).min(1000))
 }
 
 /// Bounded retry with the exact same body (and therefore the same generated ids in every retry).
@@ -260,21 +310,21 @@ pub fn post_with_retries(
     let attempts = retries.saturating_add(1).min(10);
     for attempt in 1..=attempts {
         match post_once(host, port, token, body, timeout) {
-            Ok((200, body)) => {
+            Ok((200, _retry_after, body)) => {
                 return EmitOutcome {
                     attempts: attempt,
                     status: Some(200),
                     body: Some(body),
                 }
             }
-            Ok((status, _body)) if (400..500).contains(&status) && status != 429 => {
+            Ok((status, _retry_after, _body)) if (400..500).contains(&status) && status != 429 => {
                 return EmitOutcome {
                     attempts: attempt,
                     status: Some(status),
                     body: None,
                 }
             }
-            Ok((status, _body)) => {
+            Ok((status, retry_after, _body)) => {
                 if attempt == attempts {
                     return EmitOutcome {
                         attempts: attempt,
@@ -282,6 +332,10 @@ pub fn post_with_retries(
                         body: None,
                     };
                 }
+                std::thread::sleep(Duration::from_millis(retry_backoff_ms(
+                    attempt,
+                    retry_after,
+                )));
             }
             Err(_) => {
                 if attempt == attempts {
@@ -291,6 +345,7 @@ pub fn post_with_retries(
                         body: None,
                     };
                 }
+                std::thread::sleep(Duration::from_millis(retry_backoff_ms(attempt, None)));
             }
         }
     }
@@ -338,3 +393,26 @@ pub fn encode_batch(events: &[Value]) -> Result<Vec<u8>, TraceError> {
 
 #[allow(dead_code)]
 fn _context_value_hint(_: ContextValue, _: &BTreeMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_is_bounded_and_respects_retry_after() {
+        assert_eq!(retry_backoff_ms(1, None), 100);
+        assert_eq!(retry_backoff_ms(2, Some(50)), 200);
+        assert_eq!(retry_backoff_ms(1, Some(5000)), 1000);
+    }
+
+    #[test]
+    fn caller_event_id_validation() {
+        assert!(valid_caller_event_id("abcdef0123456789"));
+        assert!(valid_caller_event_id("abcdef0123456789abcdef0123456789"));
+        assert!(valid_caller_event_id(
+            "12345678-1234-1234-1234-123456789abc"
+        ));
+        assert!(!valid_caller_event_id("custom-id-must-be-replaced"));
+        assert!(!valid_caller_event_id(""));
+    }
+}

@@ -2654,6 +2654,28 @@ async fn otlp_context_precedence_conflict_drop_and_two_concurrent_runs() {
     assert!(!attrs.contains("not-int"));
     assert_eq!(rows[1].event.harness.as_deref(), Some("claude-code"));
 
+    // Header card 0 lower bound is invalid -> drop field with no fallback/conflict (event
+    // still has record card 5; invalid higher/sibling source must not create a 0 conflict).
+    let header_card_zero_body = context_body(
+        json!([
+            {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+            {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}}
+        ]),
+        json!([{"key":"tracepatrol.card","value":{"intValue":"5"}}]),
+    );
+    let reply = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &header_card_zero_body,
+        &[("X-Tracepatrol-Card", "0")],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let attrs = serde_json::to_string(&query_rows(&running.state).last().unwrap().event.attributes)
+        .unwrap();
+    assert!(!attrs.contains("tracepatrol.card"), "{attrs}");
+
     // Header-only invalid value drops field; no echo; unknown header harness maps other.
     let header_only = post(
         &running,
@@ -3043,6 +3065,23 @@ async fn trace_endpoint_atomic_idempotency_conflicts_merges_and_response_limit()
     let rows = query_rows(&running.state);
     let last = rows.last().unwrap();
     assert!(!last.event.attributes.contains_key("tracepatrol.run_id"));
+    // Header card 0 is invalid lower bound: drop field (no conflict with event card).
+    let card_zero_event = trace_log_event(None, 6003, json!({"attributes":{"tracepatrol.card":5}}));
+    let reply = trace_post(
+        &running,
+        std::slice::from_ref(&card_zero_event),
+        &[("X-Tracepatrol-Card", "0")],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    assert!(!rows
+        .last()
+        .unwrap()
+        .event
+        .attributes
+        .contains_key("tracepatrol.card"));
+
     let header_ctx = trace_log_event(
         None,
         6002,
@@ -3163,6 +3202,47 @@ async fn emit_reads_token_only_from_file_generates_ids_and_skips_without_alterin
     assert!(attrs.contains(r#""tracepatrol.pr":11"#));
     assert!(attrs.contains(r#""tracepatrol.step":"pr""#));
     assert!(attrs.contains(r#""tracepatrol.token.type":"output""#));
+
+    // Valid caller-provided id is preserved (no overwrite); --card 0 is dropped without
+    // overriding an existing event card attribute.
+    let preserve_id = "abcdef0123456789";
+    let preserve_event = trace_log_event(
+        Some(preserve_id),
+        9004,
+        json!({"attributes":{"tracepatrol.card":5}}),
+    );
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "500",
+            "--card",
+            "0",
+        ],
+        preserve_event.to_string().as_bytes(),
+        &[],
+    );
+    assert!(out.status.success());
+    let rows = query_rows(&running.state);
+    let last = rows.last().unwrap();
+    assert_eq!(last.event.id.as_deref(), Some(preserve_id));
+    assert_eq!(
+        last.event
+            .attributes
+            .get("tracepatrol.card")
+            .and_then(Value::as_u64),
+        Some(5)
+    );
 
     // Invalid optional correlation values drop without echo; public env run_id works.
     let env_run = "ffffffffffffffffffffffffffffffff";
@@ -3506,7 +3586,7 @@ async fn emit_local_unavailability_skips_exit_zero_only_usage_flags_nonzero() {
     ]);
     let out = run_bin_env(&stall_args, event.as_bytes(), &[]);
     assert!(out.status.success(), "timeout must exit 0");
-    assert!(query_rows(&running.state).len() == 0);
+    assert!(query_rows(&running.state).is_empty());
     stall_task.abort();
     let _ = stall_task.await;
 
@@ -3537,8 +3617,18 @@ async fn emit_local_unavailability_skips_exit_zero_only_usage_flags_nonzero() {
         let url_pos = args.iter().position(|a| *a == "--url").unwrap() + 1;
         args[url_pos] = stub_url.as_str();
         args.extend(["--state-dir", state.to_str().unwrap(), "--retries", "1"]);
+        let started = std::time::Instant::now();
         let out = run_bin_env(&args, event.as_bytes(), &[]);
+        let elapsed = started.elapsed();
         assert!(out.status.success(), "HTTP {status} skip must exit 0");
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "retry backoff missing: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry/backoff unbounded: {elapsed:?}"
+        );
         let _ = stub_task.await;
     }
 
@@ -3565,4 +3655,63 @@ async fn emit_local_unavailability_skips_exit_zero_only_usage_flags_nonzero() {
         );
         assert!(!json_error_code(&out).is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_read_deadline_is_total_per_attempt_against_slow_trickle() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    write_0600(&running.state.join("auth.token"), TOKEN.as_bytes());
+    write_0600(
+        &running.state.join("allowed_pairs"),
+        b"patrolworks:tracepatrol\n",
+    );
+    let trickle = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let trickle_url = format!(
+        "http://127.0.0.1:{}/v1/trace",
+        trickle.local_addr().unwrap().port()
+    );
+    let trickle_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = trickle.accept().await {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                .await;
+            for _ in 0..100 {
+                if stream.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let out = run_bin(
+        &[
+            "emit",
+            "--state-dir",
+            running.state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--url",
+            &trickle_url,
+            "--timeout-ms",
+            "120",
+            "--retries",
+            "1",
+        ],
+        trace_log_event(None, 9300, json!({}))
+            .to_string()
+            .as_bytes(),
+    );
+    let elapsed = started.elapsed();
+    assert!(out.status.success(), "slow trickle must skip exit 0");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "emit read deadline renewed per read instead of total attempt: {elapsed:?}"
+    );
+    trickle_task.abort();
+    let _ = trickle_task.await;
 }

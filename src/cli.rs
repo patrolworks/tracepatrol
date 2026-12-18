@@ -54,6 +54,8 @@ Prune is global and prefix-only by seq; filters apply only to query/tail/export.
 criteria intersect: prune deletes no more than the smallest cutoff of any criterion supplied.
 emit skips missing/unreadable local state/token/allowlist or disallowed pair with sanitized typed
 error on stderr and exit code 0; only usage/flag errors (unknown/missing/invalid flags) exit non-zero.
+emit preserves a valid caller hex/UUID id or generates a CSPRNG 32-hex id before attempt 1; retries
+use bounded per-attempt deadline/backoff. Pilot must pass explicit non-4318 --port/--url.
 ";
 
 pub fn run(args: Vec<String>) -> Result<(), TraceError> {
