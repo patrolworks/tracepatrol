@@ -1,0 +1,42 @@
+{
+  "synthetic": true,
+  "harness": "claude-code",
+  "version": "2.1.348",
+  "signal": "logs",
+  "payload": {
+    "resourceLogs": [{
+      "resource": {"attributes": [
+        {"key": "tracepatrol.project", "value": {"stringValue": "patrolworks"}},
+        {"key": "tracepatrol.repository", "value": {"stringValue": "tracepatrol"}},
+        {"key": "tracepatrol.harness", "value": {"stringValue": "claude-code"}},
+        {"key": "tracepatrol.actor", "value": {"stringValue": "agent"}},
+        {"key": "tracepatrol.run_id", "value": {"stringValue": "11111111111111111111111111111111"}}
+      ]},
+      "scopeLogs": [{
+        "logRecords": [
+          {
+            "timeUnixNano": "1000000000",
+            "severityNumber": 9,
+            "body": {"stringValue": "synthetic-body-content"},
+            "attributes": [
+              {"key": "model", "value": {"stringValue": "safe-model"}},
+              {"key": "type", "value": {"stringValue": "cacheRead"}},
+              {"key": "tool.name", "value": {"stringValue": "safe-tool"}},
+              {"key": "user.email", "value": {"stringValue": "synthetic-user@example.invalid"}},
+              {"key": "session.id", "value": {"stringValue": "synthetic-session-id"}},
+              {"key": "gen_ai.prompt", "value": {"stringValue": "synthetic-prompt-content"}}
+            ]
+          },
+          {
+            "timeUnixNano": "2000000000",
+            "severityNumber": 9,
+            "attributes": [
+              {"key": "type", "value": {"stringValue": "unknown-native-token"}},
+              {"key": "tool.name", "value": {"stringValue": "safe-tool"}}
+            ]
+          }
+        ]
+      }]
+    }]
+  }
+}

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Thin local opt-in flow wrapper: emits start/end trace/1 flow events via `tracepatrol emit`,
+# sanitizes child OTLP/content overrides, never reads or exports the token, and preserves the
+# caller command exit code. No proxy, no global config writes, no credential/home copy.
+set -u
+
+usage() {
+    echo '{"error":{"code":"usage","message":"usage error"}}' >&2
+    exit 2
+}
+
+state_dir=""
+url=""
+project=""
+repository=""
+harness=""
+actor="agent"
+profile="generic"
+step=""
+card=""
+issue=""
+pr=""
+run_id=""
+outcome="ok"
+event_only=0
+allow_pairs=()
+command=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --state-dir) [ $# -ge 2 ] || usage; state_dir="$2"; shift 2 ;;
+        --url) [ $# -ge 2 ] || usage; url="$2"; shift 2 ;;
+        --project) [ $# -ge 2 ] || usage; project="$2"; shift 2 ;;
+        --repository) [ $# -ge 2 ] || usage; repository="$2"; shift 2 ;;
+        --allow-pair) [ $# -ge 2 ] || usage; allow_pairs+=("$2"); shift 2 ;;
+        --harness) [ $# -ge 2 ] || usage; harness="$2"; shift 2 ;;
+        --actor) [ $# -ge 2 ] || usage; actor="$2"; shift 2 ;;
+        --profile) [ $# -ge 2 ] || usage; profile="$2"; shift 2 ;;
+        --step) [ $# -ge 2 ] || usage; step="$2"; shift 2 ;;
+        --card) [ $# -ge 2 ] || usage; card="$2"; shift 2 ;;
+        --issue) [ $# -ge 2 ] || usage; issue="$2"; shift 2 ;;
+        --pr) [ $# -ge 2 ] || usage; pr="$2"; shift 2 ;;
+        --run-id) [ $# -ge 2 ] || usage; run_id="$2"; shift 2 ;;
+        --outcome) [ $# -ge 2 ] || usage; outcome="$2"; shift 2 ;;
+        --event-only) event_only=1; shift ;;
+        --) shift; command=("$@"); break ;;
+        *) usage ;;
+    esac
+done
+
+[ -n "$state_dir" ] && [ -n "$url" ] && [ -n "$project" ] && [ -n "$repository" ] || usage
+[ -n "$harness" ] && [ -n "$step" ] || usage
+[ ${#allow_pairs[@]} -gt 0 ] || usage
+if [ "$event_only" -eq 0 ] && [ ${#command[@]} -eq 0 ]; then
+    usage
+fi
+
+generate_run_id() {
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+if ! [[ "$run_id" =~ ^[0-9a-f]{32}$ ]]; then
+    run_id="$(generate_run_id)"
+fi
+
+emit_flow() {
+    local event_outcome="$1"
+    local bin="${TRACEPATROL_BIN:-tracepatrol}"
+    local args=(emit --state-dir "$state_dir" --url "$url" --project "$project" --repository "$repository"
+        --harness "$harness" --actor "$actor" --outcome "$event_outcome" --step "$step" --run-id "$run_id")
+    local pair
+    for pair in "${allow_pairs[@]}"; do
+        args+=(--allow-pair "$pair")
+    done
+    [ -n "$card" ] && args+=(--card "$card")
+    [ -n "$issue" ] && args+=(--issue "$issue")
+    [ -n "$pr" ] && args+=(--pr "$pr")
+    local event
+    event="$(printf '{"schema":"trace/1","kind":"log","event_time":%s000000000}' "$(date +%s)")"
+    printf '%s\n' "$event" | env -u TRACEPATROL_TOKEN "$bin" "${args[@]}" >/dev/null 2>/dev/null || true
+}
+
+if [ "$event_only" -eq 1 ]; then
+    emit_flow "$outcome"
+    exit 0
+fi
+
+emit_flow "unknown"
+clean_env=(
+    -u TRACEPATROL_TOKEN
+    -u OTEL_EXPORTER_OTLP_HEADERS
+    -u OTEL_EXPORTER_OTLP_LOGS_HEADERS
+    -u OTEL_EXPORTER_OTLP_METRICS_HEADERS
+    -u OTEL_EXPORTER_OTLP_TRACES_HEADERS
+    -u OTEL_EXPORTER_OTLP_ENDPOINT
+    -u OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+    -u OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+    -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+    -u OTEL_EXPORTER_OTLP_PROTOCOL
+    -u OTEL_EXPORTER_OTLP_LOGS_PROTOCOL
+    -u OTEL_EXPORTER_OTLP_METRICS_PROTOCOL
+    -u OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
+    -u OTEL_EXPORTER_OTLP_PROXY
+    -u OTEL_EXPORTER_OTLP_LOGS_PROXY
+    -u OTEL_EXPORTER_OTLP_METRICS_PROXY
+    -u OTEL_EXPORTER_OTLP_TRACES_PROXY
+    -u OTEL_LOGS_EXPORTER
+    -u OTEL_METRICS_EXPORTER
+    -u OTEL_TRACES_EXPORTER
+    "TRACEPATROL_RUN_ID=$run_id"
+    "OTEL_LOG_USER_PROMPTS=0"
+    "OTEL_LOG_TOOL_DETAILS=0"
+    "OTEL_LOG_TOOL_CONTENT=0"
+)
+case "$profile" in
+    claude) clean_env+=("CLAUDE_CODE_ENABLE_TELEMETRY=0") ;;
+    grok) clean_env+=("GROK_EXTERNAL_OTEL=0") ;;
+esac
+
+env "${clean_env[@]}" "${command[@]}"
+child_status=$?
+if [ "$child_status" -eq 0 ]; then
+    emit_flow "ok"
+else
+    emit_flow "error"
+fi
+exit "$child_status"

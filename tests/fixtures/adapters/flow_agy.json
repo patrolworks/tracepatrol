@@ -1,0 +1,24 @@
+{
+  "synthetic": true,
+  "harness": "agy",
+  "version": "1.6.0",
+  "signal": "flow",
+  "events": [
+    {
+      "schema": "trace/1",
+      "project": "patrolworks",
+      "repository": "tracepatrol",
+      "kind": "log",
+      "event_time": 1000,
+      "harness": "agy",
+      "actor": "agent",
+      "outcome": "ok",
+      "attributes": {
+        "tracepatrol.step": "build",
+        "tracepatrol.card": 7,
+        "tracepatrol.run_id": "55555555555555555555555555555555",
+        "tracepatrol.token.type": "input"
+      }
+    }
+  ]
+}

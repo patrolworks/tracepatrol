@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "captured_payload": false,
+  "pii": "synthetic-only-sentinels",
+  "entries": [
+    {"harness":"claude-code","version":"2.1.348","mechanism":"wrapper default; helper experimental unvalidated","native_otlp_real":"N/A (no live capture)","synthetic":["logs","metrics"],"fixtures":["claude_logs.json","claude_metrics.json"],"content_flags":"OTEL_LOG_USER_PROMPTS=0; OTEL_LOG_TOOL_DETAILS=0; OTEL_LOG_TOOL_CONTENT=0"},
+    {"harness":"codex","version":"codex-cli 0.179.0","mechanism":"wrapper-only / N/A native","native_otlp_real":"N/A","synthetic":["flow"],"fixtures":["flow_codex.json"],"content_flags":"log_guardian_assessments=false; log_user_prompt=false; tool_result.max_bytes=0"},
+    {"harness":"grok","version":"1.0.112","mechanism":"wrapper-only / N/A native","native_otlp_real":"N/A","synthetic":["flow"],"fixtures":["flow_grok.json"],"content_flags":"OTEL_LOG_USER_PROMPTS=0; OTEL_LOG_TOOL_DETAILS=0; OTEL_LOG_TOOL_CONTENT=0"},
+    {"harness":"opencode","version":"2.2.7","mechanism":"wrapper local","native_otlp_real":"N/A","synthetic":["flow"],"fixtures":["flow_opencode.json"],"content_flags":"OTEL_LOG_USER_PROMPTS=0; OTEL_LOG_TOOL_DETAILS=0; OTEL_LOG_TOOL_CONTENT=0"},
+    {"harness":"agy","version":"1.6.0","mechanism":"wrapper local","native_otlp_real":"N/A","synthetic":["flow"],"fixtures":["flow_agy.json"],"content_flags":"OTEL_LOG_USER_PROMPTS=0; OTEL_LOG_TOOL_DETAILS=0; OTEL_LOG_TOOL_CONTENT=0"},
+    {"harness":"hc","version":"0.1.23","mechanism":"wrapper/emit flow","native_otlp_real":"N/A","synthetic":["flow"],"fixtures":["flow_hc.json"],"content_flags":"OTEL_LOG_USER_PROMPTS=0; OTEL_LOG_TOOL_DETAILS=0; OTEL_LOG_TOOL_CONTENT=0"}
+  ]
+}

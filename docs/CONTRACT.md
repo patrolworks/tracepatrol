@@ -237,7 +237,9 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   generates a fresh CSPRNG 16-byte/32-hex `id` per event BEFORE the first attempt when the caller
   id is absent/invalid and preserves a valid caller id (1..=128 hex or canonical UUID); preserves
   the exact body/id across bounded retries (`--timeout-ms` total deadline per attempt, `--retries`,
-  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s); no automatic
+  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s; overall
+  wall-clock cap `--total-timeout-ms` default 5000ms bounds attempts/backoff independent of
+  retries x timeout); no automatic
   retry without id; lost ack retry yields `duplicates:1`. Accepts
   harness/actor/outcome and correlation attrs (`--card/--issue/--pr/--step/--token-type`), public
   `run_id` via `--run-id` or `TRACEPATROL_RUN_ID` (never raw session id). Delivery timeout/error/

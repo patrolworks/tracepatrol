@@ -1,0 +1,24 @@
+{
+  "synthetic": true,
+  "harness": "codex",
+  "version": "codex-cli 0.179.0",
+  "signal": "flow",
+  "events": [
+    {
+      "schema": "trace/1",
+      "project": "patrolworks",
+      "repository": "tracepatrol",
+      "kind": "log",
+      "event_time": 1000,
+      "harness": "codex",
+      "actor": "agent",
+      "outcome": "ok",
+      "attributes": {
+        "tracepatrol.step": "ci",
+        "tracepatrol.card": 7,
+        "tracepatrol.run_id": "22222222222222222222222222222222",
+        "tracepatrol.token.type": "input"
+      }
+    }
+  ]
+}

@@ -119,7 +119,8 @@ Create mode-0600 files inside the state directory:
   reads `auth.token` directly from the 0600 file (never env/argv), accepts JSON/JSONL on stdin or
   file, preserves a valid caller hex/UUID id and generates a fresh CSPRNG 16B/32hex id before
   attempt 1 when absent/invalid, and reuses the same id/body for bounded retries with ~100ms x
-  attempt backoff (numeric Retry-After capped at 1s) and a total deadline per attempt; timeout/
+  attempt backoff (numeric Retry-After capped at 1s), a total deadline per attempt and an overall
+  wall-clock cap `--total-timeout-ms` (default 5000ms independent of retries x timeout); timeout/
   error/skip exits 0 so caller flows are unaffected. Missing/removed/unreadable state dir,
   auth.token or allowed_pairs, or a pair not allowed by config, is a skip with sanitized typed
   error JSON on stderr (no value/secret echo) and exit 0; only usage/flag errors (unknown/missing/

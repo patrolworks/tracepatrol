@@ -298,7 +298,8 @@ fn retry_backoff_ms(attempt: usize, retry_after_ms: Option<u64>) -> u64 {
     base.max(retry_after_ms.unwrap_or(0).min(1000))
 }
 
-/// Bounded retry with the exact same body (and therefore the same generated ids in every retry).
+/// Bounded retry with the exact same body (same generated ids in every retry) and a total
+/// wall-clock deadline independent of retries x per-attempt timeout/backoff.
 pub fn post_with_retries(
     host: &str,
     port: u16,
@@ -306,10 +307,20 @@ pub fn post_with_retries(
     body: &[u8],
     timeout: Duration,
     retries: usize,
+    total_timeout: Duration,
 ) -> EmitOutcome {
+    let wall_deadline = Instant::now() + total_timeout;
     let attempts = retries.saturating_add(1).min(10);
+    let mut last_status = None;
     for attempt in 1..=attempts {
-        match post_once(host, port, token, body, timeout) {
+        let Some(remaining) = wall_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            break;
+        };
+        let attempt_timeout = timeout.min(remaining);
+        match post_once(host, port, token, body, attempt_timeout) {
             Ok((200, _retry_after, body)) => {
                 return EmitOutcome {
                     attempts: attempt,
@@ -325,6 +336,7 @@ pub fn post_with_retries(
                 }
             }
             Ok((status, retry_after, _body)) => {
+                last_status = Some(status);
                 if attempt == attempts {
                     return EmitOutcome {
                         attempts: attempt,
@@ -332,10 +344,18 @@ pub fn post_with_retries(
                         body: None,
                     };
                 }
-                std::thread::sleep(Duration::from_millis(retry_backoff_ms(
-                    attempt,
-                    retry_after,
-                )));
+                let Some(remaining) = wall_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    break;
+                };
+                let backoff = Duration::from_millis(retry_backoff_ms(attempt, retry_after));
+                let backoff = backoff.min(remaining);
+                if backoff.is_zero() {
+                    break;
+                }
+                std::thread::sleep(backoff);
             }
             Err(_) => {
                 if attempt == attempts {
@@ -345,13 +365,23 @@ pub fn post_with_retries(
                         body: None,
                     };
                 }
-                std::thread::sleep(Duration::from_millis(retry_backoff_ms(attempt, None)));
+                let Some(remaining) = wall_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    break;
+                };
+                let backoff = Duration::from_millis(retry_backoff_ms(attempt, None)).min(remaining);
+                if backoff.is_zero() {
+                    break;
+                }
+                std::thread::sleep(backoff);
             }
         }
     }
     EmitOutcome {
         attempts,
-        status: None,
+        status: last_status,
         body: None,
     }
 }
