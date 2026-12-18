@@ -37,6 +37,7 @@ USAGE:
   tracepatrol token --state-dir DIR [--rotate]
   tracepatrol emit --state-dir DIR --project P --repository R [--allow-pair P:R]... \\
       [--url http://127.0.0.1:4318/v1/trace] [--timeout-ms N] [--retries N] \\
+      [--total-timeout-ms N]
       [--harness H] [--actor A] [--outcome O] [--run-id 32hex] [--card N] [--issue N] \\
       [--pr N] [--step S] [--token-type T] [FILE|-]
   tracepatrol serve --state-dir DIR [--bind 127.0.0.1|::1] [--port 4318] \\
@@ -55,7 +56,8 @@ criteria intersect: prune deletes no more than the smallest cutoff of any criter
 emit skips missing/unreadable local state/token/allowlist or disallowed pair with sanitized typed
 error on stderr and exit code 0; only usage/flag errors (unknown/missing/invalid flags) exit non-zero.
 emit preserves a valid caller hex/UUID id or generates a CSPRNG 32-hex id before attempt 1; retries
-use bounded per-attempt deadline/backoff. Pilot must pass explicit non-4318 --port/--url.
+use bounded per-attempt deadline/backoff under a total wall-clock cap (--total-timeout-ms,
+default 5000). Pilot must pass explicit non-4318 --port/--url.
 ";
 
 pub fn run(args: Vec<String>) -> Result<(), TraceError> {
@@ -661,6 +663,7 @@ fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
     let mut allow_flags = CliAllowFlags::default();
     let mut url = "http://127.0.0.1:4318/v1/trace".to_string();
     let mut timeout_ms: u64 = 300;
+    let mut total_timeout_ms: u64 = 5_000;
     let mut retries: usize = 2;
     let mut context = crate::emit::EmitContext::default();
     let mut input_path: Option<String> = None;
@@ -690,6 +693,14 @@ fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
                     .value("--retries")?
                     .parse::<usize>()
                     .map_err(|_| TraceError::InvalidConfig("invalid retries"))?
+            }
+            "--total-timeout-ms" => {
+                total_timeout_ms = parser
+                    .value("--total-timeout-ms")?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0 && *value <= 60_000)
+                    .ok_or(TraceError::InvalidConfig("invalid total_timeout_ms"))?
             }
             "--harness" => context.harness = Some(parser.value("--harness")?),
             "--actor" => context.actor = Some(parser.value("--actor")?),
@@ -772,6 +783,7 @@ fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
         &body,
         Duration::from_millis(timeout_ms),
         retries,
+        Duration::from_millis(total_timeout_ms),
     );
     if let Some(response) = outcome.body {
         println!("{response}");

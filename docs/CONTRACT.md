@@ -237,7 +237,9 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   generates a fresh CSPRNG 16-byte/32-hex `id` per event BEFORE the first attempt when the caller
   id is absent/invalid and preserves a valid caller id (1..=128 hex or canonical UUID); preserves
   the exact body/id across bounded retries (`--timeout-ms` total deadline per attempt, `--retries`,
-  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s); no automatic
+  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s; overall
+  wall-clock cap `--total-timeout-ms` default 5000ms bounds attempts/backoff independent of
+  retries x timeout); no automatic
   retry without id; lost ack retry yields `duplicates:1`. Accepts
   harness/actor/outcome and correlation attrs (`--card/--issue/--pr/--step/--token-type`), public
   `run_id` via `--run-id` or `TRACEPATROL_RUN_ID` (never raw session id). Delivery timeout/error/
@@ -252,3 +254,23 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   `tracepatrol.card` etc. (if one ever existed) would replay as a conflict under R6.2.1. No such
   events existed in real operation because the keys were not persisted; schema version/checksum
   is unchanged and events without new keys replay/export with identical hash.
+
+
+## R6.2.2 adapter/wrapper contract
+
+- Local wrappers emit flow events via `tracepatrol emit`; no token-injecting proxy, third-party
+  plugin, global config/LaunchAgent/cron, credentials/home copy or real payload capture. Token is
+  read only by emit from 0600 `auth.token`; wrappers sanitize inherited `TRACEPATROL_TOKEN`, OTLP
+  header/endpoint/protocol/exporter/proxy overrides and force content flags off. Ordinary
+  `HTTP(S)_PROXY`/`NO_PROXY` are not cleared by wrappers (harness network only; child never gets
+  token). Run propagation precedence: valid `--run-id` > valid inherited `TRACEPATROL_RUN_ID` >
+  CSPRNG 16B/32hex; nested wrappers and event-only flows keep one run_id; invalid sources fall
+  through. Duplicate harness/profile flags are rejected. Wrappers forward SIGTERM/SIGINT/SIGHUP
+  to the child, wait and emit `outcome=error`; child exit code is preserved, SIGINT is re-raised
+  for rc -2 after the end event, and a base Perl exec shim restores default INT/QUIT dispositions
+  in the async child (no new Rust dependency). Experimental Claude
+  headers helper reads 0600 token directly (symlink/loose rejected; token charset `[A-Za-z0-9_-]`),
+  same-UID limit declared; native real OTLP is N/A unless validated in a later PM-approved pilot.
+  Templates keep content/PII flags off and HTTP loopback per-signal exporters; Grok native block
+  commented/off by default (wrapper-only/N/A). Synthetic fixtures/matrix live under
+  `tests/fixtures/adapters/` + `docs/ADAPTERS.md` and are checked by `scripts/ci/check-adapters.sh`.

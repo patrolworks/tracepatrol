@@ -1,0 +1,9 @@
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0",
+    "OTEL_LOG_USER_PROMPTS": "0",
+    "OTEL_LOG_TOOL_DETAILS": "0",
+    "OTEL_LOG_TOOL_CONTENT": "0"
+  },
+  "otelHeadersHelper": "scripts/adapters/claude-otel-headers.sh --state-dir state"
+}

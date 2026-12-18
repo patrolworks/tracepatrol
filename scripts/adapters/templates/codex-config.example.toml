@@ -1,0 +1,10 @@
+# Temporary/isolated Codex CLI template (wrapper-only / N/A native by default).
+# Never copy auth.json/credentials/home or write this into global config; use an isolated
+# temporary config only if the installed version proves support. HTTP loopback only, no gRPC/
+# statsig/console exporters; clear per-signal endpoint/protocol/header/proxy overrides first.
+[otel]
+log_guardian_assessments = false
+log_user_prompt = false
+
+[otel.tool_result]
+max_bytes = 0

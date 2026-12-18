@@ -1,0 +1,24 @@
+{
+  "synthetic": true,
+  "harness": "hc",
+  "version": "0.1.23",
+  "signal": "flow",
+  "events": [
+    {
+      "schema": "trace/1",
+      "project": "patrolworks",
+      "repository": "tracepatrol",
+      "kind": "log",
+      "event_time": 1000,
+      "harness": "hc",
+      "actor": "agent",
+      "outcome": "ok",
+      "attributes": {
+        "tracepatrol.step": "dispatch",
+        "tracepatrol.card": 7,
+        "tracepatrol.run_id": "66666666666666666666666666666666",
+        "tracepatrol.token.type": "input"
+      }
+    }
+  ]
+}

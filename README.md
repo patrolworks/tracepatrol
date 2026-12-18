@@ -259,13 +259,25 @@ license notices and dependency policy.
   reads `auth.token` 0600 directly in-process (never argv/env/log/stdout), accepts event/JSONL via
   stdin or file, preserves a valid caller hex/UUID event `id` and generates CSPRNG 16B/32hex only
   when absent/invalid before attempt 1; preserves same id/body across bounded retries with
-  ~100ms x attempt backoff (Retry-After capped 1s) and total per-attempt deadline (`--timeout-ms`,
-  `--retries`). Timeout/error/skip never changes caller exit code (exits 0). Missing/unreadable
+  ~100ms x attempt backoff (Retry-After capped 1s), total per-attempt deadline (`--timeout-ms`,
+  `--retries`) and overall wall-clock cap `--total-timeout-ms` (default 5000ms). Timeout/error/
+  skip never changes caller exit code (exits 0). Missing/unreadable
   state dir/auth.token/allowed_pairs or pair outside config is a skip with sanitized typed error
   JSON on stderr and exit 0; only usage/flag errors return non-zero. Correlate via
   `--harness/--actor/--outcome/--card/--issue/--pr/--step/--token-type` and public `run_id` via
   `--run-id` or public `TRACEPATROL_RUN_ID`. Pilot must use explicit non-4318 `--port`/`--url`.
   Native OTLP card/pr correlation is limited to session-start resource attrs; mid-session changes
   use `run_id` plus emitted flow events. Allowlist widening changes hash only for events with new
-  keys (none existed in real old stores; schema/hash/export for old events unchanged). R6.2.2
-  adapters/wrappers and R6.2.3 pilot are separate cards.
+  keys (none existed in real old stores; schema/hash/export for old events unchanged).
+
+## R6.2.2 local adapters/wrappers and synthetic fixtures
+
+Opt-in local wrappers under `scripts/adapters/` (`flow-wrapper.sh` plus thin per-harness wrappers
+for Claude/Codex/Grok/OpenCode/Agy/hc) emit correlated flow events via `tracepatrol emit`; no
+token-injecting proxy, no third-party plugin, no global config/LaunchAgent/cron writes, no
+credential/home copies. Templates under `scripts/adapters/templates/` keep content/PII flags off
+and HTTP loopback per-signal exporter settings (no gRPC/statsig/console); synthetic fixtures under
+`tests/fixtures/adapters/` contain only synthetic sentinels and matrix evidence for detected
+installed versions. See `docs/ADAPTERS.md` and `scripts/ci/check-adapters.sh`. `emit` has an
+overall wall-clock cap `--total-timeout-ms` (default 5000ms) independent of retries x timeout.
+R6.2.3 pilot/report is a separate card.

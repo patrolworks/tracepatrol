@@ -119,7 +119,8 @@ Create mode-0600 files inside the state directory:
   reads `auth.token` directly from the 0600 file (never env/argv), accepts JSON/JSONL on stdin or
   file, preserves a valid caller hex/UUID id and generates a fresh CSPRNG 16B/32hex id before
   attempt 1 when absent/invalid, and reuses the same id/body for bounded retries with ~100ms x
-  attempt backoff (numeric Retry-After capped at 1s) and a total deadline per attempt; timeout/
+  attempt backoff (numeric Retry-After capped at 1s), a total deadline per attempt and an overall
+  wall-clock cap `--total-timeout-ms` (default 5000ms independent of retries x timeout); timeout/
   error/skip exits 0 so caller flows are unaffected. Missing/removed/unreadable state dir,
   auth.token or allowed_pairs, or a pair not allowed by config, is a skip with sanitized typed
   error JSON on stderr (no value/secret echo) and exit 0; only usage/flag errors (unknown/missing/
@@ -136,3 +137,18 @@ Create mode-0600 files inside the state directory:
   be individually allowlisted; cumulative/retry metric points are not summed as usage. Native
   card/pr can only be attached at session start via resource attrs; mid-session correlation uses
   `run_id` + emit flow events (R6.2.2 adapters/wrappers and R6.2.3 pilot remain out of scope).
+
+
+## R6.2.2 adapters/wrappers
+
+Wrappers in `scripts/adapters/` are local opt-in thin flow emitters via `tracepatrol emit`
+(token read only by emit; no proxy/global config/credential copies). Run propagation:
+`--run-id` valid > inherited `TRACEPATROL_RUN_ID` valid > CSPRNG 32hex; nested wrappers keep the
+same run_id. Wrappers reject repeated harness/profile overrides, preserve child exit codes,
+forward SIGTERM/SIGINT/SIGHUP to the child and wait/emit `outcome=error`; SIGINT is re-raised
+for rc -2 and a base Perl shim restores default INT/QUIT in the child. They clear OTLP headers/
+endpoints/protocols/exporters/proxy overrides and force content flags off; ordinary `HTTP_PROXY`/
+`HTTPS_PROXY`/`NO_PROXY` pass through for harness traffic (never affect the token). Experimental
+Claude helper reads 0600 `auth.token`, rejects symlink/loose mode and non-`[A-Za-z0-9_-]` token
+bytes, same-UID limitation declared. See `docs/ADAPTERS.md` for matrix, versions, synthetic
+fixtures, templates, cleanup/transcript scan and pilot non-4318 port/url guidance.

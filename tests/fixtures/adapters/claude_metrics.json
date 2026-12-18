@@ -1,0 +1,42 @@
+{
+  "synthetic": true,
+  "harness": "claude-code",
+  "version": "2.1.348",
+  "signal": "metrics",
+  "payload": {
+    "resourceMetrics": [{
+      "resource": {"attributes": [
+        {"key": "tracepatrol.project", "value": {"stringValue": "patrolworks"}},
+        {"key": "tracepatrol.repository", "value": {"stringValue": "tracepatrol"}},
+        {"key": "tracepatrol.harness", "value": {"stringValue": "claude-code"}}
+      ]},
+      "scopeMetrics": [{
+        "metrics": [{
+          "name": "claude_code.token.usage",
+          "unit": "{token}",
+          "sum": {
+            "aggregationTemporality": 2,
+            "isMonotonic": true,
+            "dataPoints": [
+              {"timeUnixNano":"1000000000","startTimeUnixNano":"1","flags":0,"asInt":"10","attributes":[
+                {"key":"type","value":{"stringValue":"input"}},
+                {"key":"model","value":{"stringValue":"safe-model"}},
+                {"key":"user.email","value":{"stringValue":"synthetic-user@example.invalid"}},
+                {"key":"session.id","value":{"stringValue":"synthetic-session-id"}}
+              ]},
+              {"timeUnixNano":"2000000000","startTimeUnixNano":"1","flags":0,"asInt":"20","attributes":[
+                {"key":"type","value":{"stringValue":"cacheRead"}},
+                {"key":"model","value":{"stringValue":"safe-model"}},
+                {"key":"user.email","value":{"stringValue":"synthetic-user@example.invalid"}}
+              ]},
+              {"timeUnixNano":"3000000000","startTimeUnixNano":"1","flags":0,"asInt":"5","attributes":[
+                {"key":"type","value":{"stringValue":"unknown-native-token"}},
+                {"key":"model","value":{"stringValue":"safe-model"}}
+              ]}
+            ]
+          }
+        }]
+      }]
+    }]
+  }
+}

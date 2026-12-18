@@ -73,6 +73,9 @@ jobs:
       - name: OTLP proto manifest and license
         if: runner.os == 'Linux'
         run: bash scripts/ci/check-otlp-proto.sh
+      - name: Adapter safety and synthetic fixtures
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/check-adapters.sh
       - name: Dependency policy
         if: runner.os == 'Linux'
         run: bash scripts/ci/check-deps.sh
