@@ -1,0 +1,17 @@
+[
+  {
+    "canonical": "{\"actor\":\"agent\",\"attributes\":{\"tool.name\":\"safe-tool\",\"tracepatrol.card\":42,\"tracepatrol.run_id\":\"00112233445566778899aabbccddeeff\",\"tracepatrol.step\":\"build\"},\"event_time\":1700000000000000000,\"harness\":\"claude-code\",\"id\":\"0a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"outcome\":\"ok\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\"}",
+    "export_store0_seq1_obs2": "{\"actor\":\"agent\",\"attributes\":{\"tool.name\":\"safe-tool\",\"tracepatrol.card\":42,\"tracepatrol.run_id\":\"00112233445566778899aabbccddeeff\",\"tracepatrol.step\":\"build\"},\"event_time\":1700000000000000000,\"harness\":\"claude-code\",\"id\":\"0a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"outcome\":\"ok\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\",\"store\":{\"observed_at\":2,\"seq\":1,\"store_id\":\"00000000000000000000000000000000\"}}",
+    "hash": "7bbee5f02cf0a48398bb1d07e42a7be0f614d69db02608cc4f80f15bef85d843"
+  },
+  {
+    "canonical": "{\"attributes\":{\"tracepatrol.run_id\":\"00112233445566778899aabbccddeeff\"},\"event_time\":1700000000000000001,\"flags\":0,\"id\":\"1a0b0c0d0e0f00112233445566778899\",\"instrument\":\"gauge\",\"kind\":\"metric\",\"metric_name\":\"safe-metric\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\",\"unit\":\"ms\",\"value\":\"125\"}",
+    "export_store0_seq1_obs2": "{\"attributes\":{\"tracepatrol.run_id\":\"00112233445566778899aabbccddeeff\"},\"event_time\":1700000000000000001,\"flags\":0,\"id\":\"1a0b0c0d0e0f00112233445566778899\",\"instrument\":\"gauge\",\"kind\":\"metric\",\"metric_name\":\"safe-metric\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\",\"store\":{\"observed_at\":2,\"seq\":1,\"store_id\":\"00000000000000000000000000000000\"},\"unit\":\"ms\",\"value\":\"125\"}",
+    "hash": "930589604b1d5e7e6e64fe5a00d9ecc013cd6d609c0a60d27879e5b159ce83de"
+  },
+  {
+    "canonical": "{\"attributes\":{\"tracepatrol.issue\":7,\"tracepatrol.pr\":9,\"tracepatrol.token.type\":\"input\"},\"event_time\":1700000000000000002,\"id\":\"2a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\"}",
+    "export_store0_seq1_obs2": "{\"attributes\":{\"tracepatrol.issue\":7,\"tracepatrol.pr\":9,\"tracepatrol.token.type\":\"input\"},\"event_time\":1700000000000000002,\"id\":\"2a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\",\"store\":{\"observed_at\":2,\"seq\":1,\"store_id\":\"00000000000000000000000000000000\"}}",
+    "hash": "270cc769bbbff085bfa56507db61f7700287fab07f7d4af12d94dd67cbd533a3"
+  }
+]

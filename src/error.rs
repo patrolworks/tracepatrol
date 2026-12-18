@@ -1,5 +1,10 @@
 use thiserror::Error;
 
+pub const IDEMPOTENCY_ID_MISMATCH: &str = "id payload mismatch";
+pub const IDEMPOTENCY_ID_REUSED: &str = "id already used by another event";
+pub const IDEMPOTENCY_SPAN_ID_ROWS: &str = "span identity and id point to different rows";
+pub const IDEMPOTENCY_SPAN_ID_MISMATCH: &str = "span id payload mismatch";
+
 /// Sanitized error type: variants never carry raw input values, paths, secrets or SQL text.
 #[derive(Debug, Error)]
 pub enum TraceError {
@@ -11,6 +16,8 @@ pub enum TraceError {
     Rejected(&'static str),
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    #[error("profile rejection: {}", .0.as_str())]
+    Profile(crate::profile::ProfileReason),
     #[error("not found")]
     NotFound,
     #[error("writer lock held")]
@@ -47,6 +54,7 @@ impl TraceError {
             Self::InvalidField(_) => "invalid_field",
             Self::Rejected(_) => "rejected",
             Self::Conflict(_) => "conflict",
+            Self::Profile(_) => "profile_rejected",
             Self::NotFound => "not_found",
             Self::Locked => "locked",
             Self::CursorExpired => "cursor_expired",
@@ -62,12 +70,38 @@ impl TraceError {
         }
     }
 
+    /// Idempotency conflict: same `(project, repository, id)` with a divergent canonical payload
+    /// (or an id already bound to another row). Other conflicts (repository owner, span
+    /// merge/status) stay generic.
+    pub fn is_idempotency_conflict(&self) -> bool {
+        match self {
+            Self::Conflict(reason) => matches!(
+                *reason,
+                IDEMPOTENCY_ID_MISMATCH
+                    | IDEMPOTENCY_ID_REUSED
+                    | IDEMPOTENCY_SPAN_ID_ROWS
+                    | IDEMPOTENCY_SPAN_ID_MISMATCH
+            ),
+            Self::BatchLine { source, .. } => source.is_idempotency_conflict(),
+            _ => false,
+        }
+    }
+
+    pub fn profile_reason(&self) -> Option<crate::profile::ProfileReason> {
+        match self {
+            Self::Profile(reason) => Some(*reason),
+            Self::BatchLine { source, .. } => source.profile_reason(),
+            _ => None,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             Self::InvalidJson => "invalid JSON".to_string(),
             Self::InvalidField(field) => format!("invalid field: {field}"),
             Self::Rejected(reason) => format!("permanent rejection: {reason}"),
             Self::Conflict(reason) => format!("conflict: {reason}"),
+            Self::Profile(reason) => format!("profile rejection: {}", reason.as_str()),
             Self::NotFound => "not found".to_string(),
             Self::Locked => "writer lock held".to_string(),
             Self::CursorExpired => "cursor expired".to_string(),

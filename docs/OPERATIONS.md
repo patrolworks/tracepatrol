@@ -152,3 +152,18 @@ endpoints/protocols/exporters/proxy overrides and force content flags off; ordin
 Claude helper reads 0600 `auth.token`, rejects symlink/loose mode and non-`[A-Za-z0-9_-]` token
 bytes, same-UID limitation declared. See `docs/ADAPTERS.md` for matrix, versions, synthetic
 fixtures, templates, cleanup/transcript scan and pilot non-4318 port/url guidance.
+
+## R6.3.1 Patrol profile operations
+
+- Before enabling the Patrol exporter, configure the pair in `allowed_pairs` and the exact names
+  `name patrol.card.duration_ms`, `name patrol.review.rework_count`, `name patrol.execution.count`
+  in `allowlists`, then check `GET /v1/preflight?project=..&repository=..` (Bearer) returns
+  `"ready":true`. Preflight is read-only and never advances `seq`.
+- `GET /capabilities` lists the fixed capabilities; it does not depend on config.
+- `GET /v1/profile/counters` shows per-reason profile rejections and `conflict_400`/`duplicates`/
+  `accepted`; counters are in-memory (reset on restart) and never contain values. A rising
+  `visibility_blind` means a sender is trying to export blind events: fix the sender, events are
+  never stored.
+- A 400 with `"error":{"code":"conflict"}` on `/v1/trace` means an id was reused with a
+  different payload; nothing in that batch was persisted. Do not retry the same bytes expecting a
+  different result; send one event per request to isolate the offending event.

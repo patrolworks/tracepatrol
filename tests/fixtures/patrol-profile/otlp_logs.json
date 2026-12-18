@@ -1,0 +1,206 @@
+{
+ "resourceLogs": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "tracepatrol.project",
+      "value": {
+       "stringValue": "patrolworks"
+      }
+     },
+     {
+      "key": "tracepatrol.repository",
+      "value": {
+       "stringValue": "tracepatrol"
+      }
+     },
+     {
+      "key": "tracepatrol.harness",
+      "value": {
+       "stringValue": "codex"
+      }
+     },
+     {
+      "key": "tracepatrol.run_id",
+      "value": {
+       "stringValue": "00112233445566778899aabbccddeeff"
+      }
+     }
+    ]
+   },
+   "scopeLogs": [
+    {
+     "scope": {
+      "name": "synthetic"
+     },
+     "logRecords": [
+      {
+       "timeUnixNano": "1700000000000003001",
+       "attributes": [
+        {
+         "key": "tracepatrol.profile",
+         "value": {
+          "stringValue": "patrol.v1"
+         }
+        },
+        {
+         "key": "tracepatrol.visibility",
+         "value": {
+          "stringValue": "public"
+         }
+        },
+        {
+         "key": "tracepatrol.card_ref",
+         "value": {
+          "stringValue": "cr-0123456789abcdef0123456789abcdef"
+         }
+        },
+        {
+         "key": "tracepatrol.stage",
+         "value": {
+          "stringValue": "dispatch"
+         }
+        },
+        {
+         "key": "tracepatrol.issue",
+         "value": {
+          "intValue": "92"
+         }
+        }
+       ]
+      },
+      {
+       "timeUnixNano": "1700000000000003002",
+       "attributes": [
+        {
+         "key": "tracepatrol.profile",
+         "value": {
+          "stringValue": "patrol.v1"
+         }
+        },
+        {
+         "key": "tracepatrol.visibility",
+         "value": {
+          "stringValue": "public"
+         }
+        },
+        {
+         "key": "tracepatrol.card_ref",
+         "value": {
+          "stringValue": "cr-0123456789abcdef0123456789abcdef"
+         }
+        },
+        {
+         "key": "tracepatrol.stage",
+         "value": {
+          "stringValue": "rollout"
+         }
+        }
+       ]
+      },
+      {
+       "timeUnixNano": "1700000000000003003",
+       "attributes": [
+        {
+         "key": "tracepatrol.profile",
+         "value": {
+          "stringValue": "patrol.v1"
+         }
+        },
+        {
+         "key": "tracepatrol.visibility",
+         "value": {
+          "stringValue": "public"
+         }
+        },
+        {
+         "key": "tracepatrol.card_ref",
+         "value": {
+          "stringValue": "cr-0123456789abcdef0123456789abcdef"
+         }
+        },
+        {
+         "key": "tracepatrol.stage",
+         "value": {
+          "stringValue": "outbox"
+         }
+        },
+        {
+         "key": "tracepatrol.run_id",
+         "value": {
+          "stringValue": "bad"
+         }
+        }
+       ]
+      },
+      {
+       "timeUnixNano": "1700000000000003004",
+       "attributes": [
+        {
+         "key": "tracepatrol.profile",
+         "value": {
+          "stringValue": "patrol.v1"
+         }
+        },
+        {
+         "key": "tracepatrol.visibility",
+         "value": {
+          "stringValue": "blind_public"
+         }
+        },
+        {
+         "key": "tracepatrol.card_ref",
+         "value": {
+          "stringValue": "cr-0123456789abcdef0123456789abcdef"
+         }
+        },
+        {
+         "key": "tracepatrol.stage",
+         "value": {
+          "stringValue": "build"
+         }
+        }
+       ]
+      },
+      {
+       "timeUnixNano": "1700000000000003005",
+       "attributes": [
+        {
+         "key": "tracepatrol.profile",
+         "value": {
+          "stringValue": "patrol.v1"
+         }
+        },
+        {
+         "key": "tracepatrol.visibility",
+         "value": {
+          "stringValue": "public"
+         }
+        },
+        {
+         "key": "tracepatrol.card_ref",
+         "value": {
+          "stringValue": "cr-0123456789abcdef0123456789abcdef"
+         }
+        },
+        {
+         "key": "tracepatrol.stage",
+         "value": {
+          "stringValue": "dispatch"
+         }
+        },
+        {
+         "key": "tracepatrol.actor",
+         "value": {
+          "stringValue": "robot"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

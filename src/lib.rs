@@ -11,6 +11,7 @@ pub mod fsutil;
 pub mod ingest;
 pub mod json;
 pub mod otlp;
+pub mod profile;
 pub mod redact;
 pub mod store;
 pub mod trace1;

@@ -281,3 +281,16 @@ and HTTP loopback per-signal exporter settings (no gRPC/statsig/console); synthe
 installed versions. See `docs/ADAPTERS.md` and `scripts/ci/check-adapters.sh`. `emit` has an
 overall wall-clock cap `--total-timeout-ms` (default 5000ms) independent of retries x timeout.
 R6.2.3 pilot/report is a separate card.
+
+## R6.3.1 Patrol event profile (`patrol.v1`)
+
+- Closed profile for public Patrol flow events: `tracepatrol.profile=patrol.v1`,
+  `tracepatrol.visibility=public`, `tracepatrol.card_ref=cr-<32 hex>`, `tracepatrol.stage`
+  (closed enum), optional `issue`/`pr`/`step`/`run_id`/`token.type`; gauges
+  `patrol.card.duration_ms`, `patrol.review.rework_count`, `patrol.execution.count`.
+  Violations are rejected with a fixed reason and counted; legacy events are unchanged.
+- `POST /v1/trace` idempotency conflicts return 400 with `"error":{"code":"conflict"}`.
+- `GET /capabilities`, `GET /v1/preflight?project=&repository=` (Bearer) and
+  `GET /v1/profile/counters`.
+- Spec: `docs/PATROL-EVENTS.md`; contract: `docs/CONTRACT.md`; synthetic fixtures:
+  `tests/fixtures/patrol-profile/`; tests: `tests/patrol_profile.rs`.

@@ -39,6 +39,7 @@ use crate::fsutil::{
     ensure_private_file, set_file_0600, validate_managed_file, validate_state_dir,
 };
 use crate::otlp::model::ContextLayer;
+use crate::profile::{self, ProfileCounters};
 use crate::store::Writer;
 
 use super::generated::opentelemetry::proto::collector::logs::v1::{
@@ -272,6 +273,7 @@ struct Inner {
     active: Arc<Semaphore>,
     queue: Arc<Semaphore>,
     budget: Arc<Budget>,
+    counters: Arc<ProfileCounters>,
 }
 
 #[derive(Clone, Copy)]
@@ -281,6 +283,8 @@ struct HttpError {
     grpc_code: i32,
     message: &'static str,
     retry_after: bool,
+    /// Optional fixed typed discriminator (`error.code`) for JSON bodies; never carries input.
+    discriminator: Option<&'static str>,
 }
 
 impl HttpError {
@@ -291,6 +295,7 @@ impl HttpError {
             grpc_code,
             message,
             retry_after: false,
+            discriminator: None,
         }
     }
 
@@ -302,6 +307,14 @@ impl HttpError {
 
 fn bad_request(media: MediaType, message: &'static str) -> HttpError {
     HttpError::new(media, StatusCode::BAD_REQUEST, 3, message)
+}
+
+/// R6.3.1 typed idempotency conflict on `/v1/trace`: status 400 (atomic, zero persistence) with
+/// a fixed `error.code="conflict"` discriminator; no id/payload/secret is echoed.
+fn idempotency_conflict() -> HttpError {
+    let mut error = bad_request(MediaType::Json, "idempotency conflict");
+    error.discriminator = Some("conflict");
+    error
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -539,10 +552,17 @@ pub struct RpcStatus {
 
 fn error_response(error: HttpError) -> Response<Full<Bytes>> {
     let body = match error.media {
-        MediaType::Json => serde_json::json!({
-            "code": error.grpc_code,
-            "message": error.message,
-        })
+        MediaType::Json => match error.discriminator {
+            None => serde_json::json!({
+                "code": error.grpc_code,
+                "message": error.message,
+            }),
+            Some(code) => serde_json::json!({
+                "code": error.grpc_code,
+                "message": error.message,
+                "error": {"code": code},
+            }),
+        }
         .to_string()
         .into_bytes(),
         MediaType::Protobuf => RpcStatus {
@@ -661,6 +681,19 @@ fn parse_context_headers(headers: &HeaderMap) -> ContextLayer {
         }
     }
     layer
+}
+
+/// R6.3.1: a profile event must not get a harness mapped from an unknown header value to
+/// `other`; true when `X-Tracepatrol-Harness` is absent or exactly one known enum value.
+fn header_harness_exact(headers: &HeaderMap) -> bool {
+    let values: Vec<&HeaderValue> = headers.get_all("x-tracepatrol-harness").iter().collect();
+    match values.as_slice() {
+        [] => true,
+        [value] => value
+            .to_str()
+            .is_ok_and(crate::profile::valid_harness_exact),
+        _ => false,
+    }
 }
 
 fn parse_header_pair(
@@ -835,6 +868,7 @@ async fn handle_trace_ndjson(
     inner: Arc<Inner>,
     payload: &[u8],
     header_context: &ContextLayer,
+    header_exact: bool,
     deadline: Instant,
 ) -> Result<Response<Full<Bytes>>, HttpError> {
     let text = std::str::from_utf8(payload)
@@ -862,6 +896,24 @@ async fn handle_trace_ndjson(
                 return Err(bad_request(MediaType::Json, "request limit exceeded"));
             }
         }
+        // R6.3.1: validate a profile event on its RAW attributes before context resolution
+        // (which would silently drop e.g. an invalid run_id); violations never reach the generic
+        // path and are counted with a fixed reason (no value echo).
+        if let Some(obj) = value.as_object() {
+            if profile::is_profile_event(obj) {
+                if let Err(reason) = profile::check_raw(obj, false, true)
+                    .and_then(|()| profile::check_context_layers([header_context]))
+                    .and(if header_exact {
+                        Ok(())
+                    } else {
+                        Err(profile::ProfileReason::ShapeInvalid)
+                    })
+                {
+                    inner.counters.record(reason);
+                    return Err(bad_request(MediaType::Json, "invalid trace event"));
+                }
+            }
+        }
         let value = apply_trace_context(value, header_context)
             .map_err(|_| bad_request(MediaType::Json, "context conflict"))?;
         let Value::Object(obj) = &value else {
@@ -883,7 +935,12 @@ async fn handle_trace_ndjson(
             IngestMode::Common,
             Some((project.as_str(), repository.as_str())),
         )
-        .map_err(|_| bad_request(MediaType::Json, "invalid trace event"))?;
+        .map_err(|error| {
+            if let Some(reason) = error.profile_reason() {
+                inner.counters.record(reason);
+            }
+            bad_request(MediaType::Json, "invalid trace event")
+        })?;
         events.push(event);
     }
     if events.is_empty() {
@@ -936,6 +993,7 @@ async fn handle_trace_ndjson(
             let duplicates = summary.replayed;
             debug_assert_eq!(accepted + duplicates, expected_lines);
             let _ = expected_lines;
+            inner.counters.record_ingest(accepted, duplicates);
             Ok(success_response(
                 MediaType::Json,
                 trace_counts_body(accepted, duplicates),
@@ -954,6 +1012,10 @@ async fn handle_trace_ndjson(
             "storage unavailable",
         )
         .retry()),
+        Err(error) if error.is_idempotency_conflict() => {
+            inner.counters.record_conflict();
+            Err(idempotency_conflict())
+        }
         Err(_) => Err(bad_request(MediaType::Json, "storage rejected request")),
     }
 }
@@ -980,7 +1042,13 @@ async fn handle_inner(
         ));
     }
     let method = parts.method;
-    if path == "/healthz" || path == "/readyz" {
+    if path == "/v1/preflight" {
+        return handle_preflight(&inner, &headers, &method, parts.uri.query()).await;
+    }
+    if matches!(
+        path,
+        "/healthz" | "/readyz" | "/capabilities" | "/v1/profile/counters"
+    ) {
         if !valid_host(&headers, &inner.bind_host, inner.bind_port) {
             return Err(HttpError::new(
                 media_hint,
@@ -1005,16 +1073,29 @@ async fn handle_inner(
                 "method not allowed",
             ));
         }
-        let text = if path == "/healthz" {
-            "{\"status\":\"ok\"}"
-        } else {
-            "{\"status\":\"ready\"}"
+        let text: Bytes = match path {
+            "/healthz" => Bytes::from_static(b"{\"status\":\"ok\"}"),
+            "/readyz" => Bytes::from_static(b"{\"status\":\"ready\"}"),
+            // Static capability document: no config, limits, token or counters.
+            "/capabilities" => Bytes::from(profile::capabilities_json().to_string()),
+            // Sanitized fixed-key counters (counts only; no values/config/token).
+            _ => Bytes::from(inner.counters.to_json().to_string()),
         };
+        // healthz/readyz stay byte/behavior identical (never capped); new GETs honor the cap.
+        if !matches!(path, "/healthz" | "/readyz") && text.len() > inner.limits.max_response_bytes {
+            return Err(HttpError::new(
+                media_hint,
+                StatusCode::SERVICE_UNAVAILABLE,
+                8,
+                "response too large",
+            )
+            .retry());
+        }
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, text.len().to_string())
-            .body(Full::new(Bytes::from_static(text.as_bytes())))
+            .body(Full::new(text))
             .unwrap());
     }
     let signal = if trace_endpoint {
@@ -1143,6 +1224,7 @@ async fn handle_inner(
         )
     };
     let header_context = parse_context_headers(&headers);
+    let header_exact = header_harness_exact(&headers);
 
     let reserved = content_length.unwrap_or(inner.limits.max_wire_bytes);
     let mut guard = BudgetGuard::new(Arc::clone(&inner.budget), reserved).ok_or_else(|| {
@@ -1229,7 +1311,14 @@ async fn handle_inner(
     };
 
     if trace_endpoint {
-        return handle_trace_ndjson(Arc::clone(&inner), &payload, &header_context, deadline).await;
+        return handle_trace_ndjson(
+            Arc::clone(&inner),
+            &payload,
+            &header_context,
+            header_exact,
+            deadline,
+        )
+        .await;
     }
     let signal = signal.ok_or_else(|| bad_request(media, "invalid request"))?;
     let request = match media {
@@ -1239,7 +1328,7 @@ async fn handle_inner(
     .map_err(|_| bad_request(media, "invalid OTLP payload"))?;
     validate_request_limits(&request, &inner.limits)
         .map_err(|_| bad_request(media, "request limit exceeded"))?;
-    let batch = normalize_request(
+    let mut batch = normalize_request(
         request,
         &inner.allow,
         header_pair.as_ref().and_then(|pair| pair.as_ref()),
@@ -1247,6 +1336,22 @@ async fn handle_inner(
         &header_context,
     )
     .map_err(|_| bad_request(media, "invalid identification or record"))?;
+    if !header_exact {
+        // Unknown header harness would be mapped to `other`: not allowed for profile records.
+        let before = batch.events.len();
+        batch
+            .events
+            .retain(|event| !event.attributes.contains_key(crate::profile::KEY_PROFILE));
+        let removed = before - batch.events.len();
+        batch.rejected += removed as u64;
+        batch.profile_rejects.extend(std::iter::repeat_n(
+            profile::ProfileReason::ShapeInvalid,
+            removed,
+        ));
+    }
+    for reason in &batch.profile_rejects {
+        inner.counters.record(*reason);
+    }
     if !batch.had_records {
         let response_body = check_success_body(signal, 0, media, inner.limits.max_response_bytes)?;
         return Ok(success_response(media, response_body));
@@ -1279,7 +1384,12 @@ async fn handle_inner(
     .await
     .unwrap_or(Err(TraceError::Database));
     match storage_result {
-        Ok(_) => Ok(success_response(media, response_body)),
+        Ok(summary) => {
+            inner
+                .counters
+                .record_ingest(summary.accepted + summary.merged, summary.replayed);
+            Ok(success_response(media, response_body))
+        }
         Err(TraceError::Timeout)
         | Err(TraceError::StorageBusy)
         | Err(TraceError::StorageFull)
@@ -1295,6 +1405,108 @@ async fn handle_inner(
         .retry()),
         Err(_) => Err(bad_request(media, "storage rejected request")),
     }
+}
+
+/// Strict `project=<slug>&repository=<slug>` query: exactly these two keys once each, no
+/// percent-encoding or extra keys.
+fn parse_preflight_query(query: Option<&str>) -> Result<(String, String), ()> {
+    let query = query.ok_or(())?;
+    let mut project = None;
+    let mut repository = None;
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=').ok_or(())?;
+        if value.contains('%') || value.contains('+') {
+            return Err(());
+        }
+        let slot = match key {
+            "project" => &mut project,
+            "repository" => &mut repository,
+            _ => return Err(()),
+        };
+        if slot.is_some() {
+            return Err(());
+        }
+        crate::config::validate_slug(value).map_err(|_| ())?;
+        *slot = Some(value.to_string());
+    }
+    Ok((project.ok_or(())?, repository.ok_or(())?))
+}
+
+/// `GET /v1/preflight?project=&repository=`: authenticated, read-only (never touches the
+/// writer/store or sequence), loopback Host/Origin enforced, fixed response keys.
+async fn handle_preflight(
+    inner: &Arc<Inner>,
+    headers: &HeaderMap,
+    method: &Method,
+    query: Option<&str>,
+) -> Result<Response<Full<Bytes>>, HttpError> {
+    let media = MediaType::Json;
+    if method != Method::GET {
+        return Err(HttpError::new(
+            media,
+            StatusCode::METHOD_NOT_ALLOWED,
+            12,
+            "method not allowed",
+        ));
+    }
+    let _queue_permit = inner.queue.clone().try_acquire_owned().map_err(|_| {
+        HttpError::new(media, StatusCode::TOO_MANY_REQUESTS, 8, "server queue full").retry()
+    })?;
+    if !valid_host(headers, &inner.bind_host, inner.bind_port) {
+        return Err(HttpError::new(
+            media,
+            StatusCode::FORBIDDEN,
+            7,
+            "invalid host",
+        ));
+    }
+    if headers.contains_key(ORIGIN) {
+        return Err(HttpError::new(
+            media,
+            StatusCode::FORBIDDEN,
+            7,
+            "origin forbidden",
+        ));
+    }
+    if !auth_ok(headers, &inner.token) {
+        return Err(HttpError::new(
+            media,
+            StatusCode::UNAUTHORIZED,
+            16,
+            "authentication required",
+        ));
+    }
+    let has_body = headers.contains_key(TRANSFER_ENCODING)
+        || headers
+            .get(CONTENT_LENGTH)
+            .is_some_and(|value| value.as_bytes() != b"0");
+    if has_body {
+        return Err(bad_request(media, "invalid request"));
+    }
+    let (project, repository) =
+        parse_preflight_query(query).map_err(|_| bad_request(media, "invalid request"))?;
+    let pair_allowed = inner.allow.require_pair(&project, &repository).is_ok();
+    let metric_names_allowed = profile::METRICS
+        .iter()
+        .all(|(name, _)| inner.allow.is_allowed_name(name));
+    let body = serde_json::json!({
+        "ready": pair_allowed && metric_names_allowed,
+        "profile": profile::PROFILE,
+        "capabilities": profile::CAPABILITIES,
+        "pair_allowed": pair_allowed,
+        "metric_names_allowed": metric_names_allowed,
+    })
+    .to_string();
+    if body.len() > inner.limits.max_response_bytes {
+        return Err(HttpError::new(
+            media,
+            StatusCode::SERVICE_UNAVAILABLE,
+            8,
+            "response too large",
+        )
+        .retry());
+    }
+    Ok(success_response(media, body.into_bytes()))
 }
 
 async fn handle_request(inner: Arc<Inner>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -1325,6 +1537,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<(), Tr
             used: AtomicUsize::new(0),
             limit: config.limits.global_budget_bytes,
         }),
+        counters: Arc::new(ProfileCounters::default()),
     });
     let mut connections: VecDeque<tokio::task::JoinHandle<()>> = VecDeque::new();
     loop {

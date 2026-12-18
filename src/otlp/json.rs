@@ -182,13 +182,17 @@ fn decode_resource(obj: Option<&Map<String, Value>>, limits: &Limits) -> PResult
     }))
 }
 
-fn decode_scope(scope: Option<&Map<String, Value>>, limits: &Limits) -> PResult<()> {
+/// Returns true when the scope attributes carry a Patrol-exclusive key (R6.3.1).
+fn decode_scope(scope: Option<&Map<String, Value>>, limits: &Limits) -> PResult<bool> {
     if let Some(scope) = scope {
         let _ = opt_string(scope, "name", limits)?;
         let _ = opt_string(scope, "version", limits)?;
-        let _ = decode_attrs(scope, limits)?;
+        let attrs = decode_attrs(scope, limits)?;
+        return Ok(attrs
+            .iter()
+            .any(|attr| crate::profile::is_exclusive_key(&attr.key)));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn decode_log_record(obj: &Map<String, Value>, limits: &Limits) -> PResult<LogRecord> {
@@ -447,8 +451,9 @@ pub fn decode(
                     let Value::Object(scope_logs) = scope_item else {
                         return Err(NormalizeError);
                     };
-                    decode_scope(scope_logs.get("scope").and_then(Value::as_object), limits)
-                        .map_err(|_| NormalizeError)?;
+                    let profile_key =
+                        decode_scope(scope_logs.get("scope").and_then(Value::as_object), limits)
+                            .map_err(|_| NormalizeError)?;
                     let records_items =
                         array_field(scope_logs, "logRecords").map_err(|_| NormalizeError)?;
                     let mut records = Vec::with_capacity(records_items.len());
@@ -462,7 +467,10 @@ pub fn decode(
                             Err(PErr::Permanent) => Err(PermanentReject::Record),
                         });
                     }
-                    scopes.push(LogsScope { records });
+                    scopes.push(LogsScope {
+                        records,
+                        profile_key,
+                    });
                 }
                 resources.push(LogsResource { resource, scopes });
             }
@@ -487,8 +495,9 @@ pub fn decode(
                     let Value::Object(scope_spans) = scope_item else {
                         return Err(NormalizeError);
                     };
-                    decode_scope(scope_spans.get("scope").and_then(Value::as_object), limits)
-                        .map_err(|_| NormalizeError)?;
+                    let profile_key =
+                        decode_scope(scope_spans.get("scope").and_then(Value::as_object), limits)
+                            .map_err(|_| NormalizeError)?;
                     let spans_items =
                         array_field(scope_spans, "spans").map_err(|_| NormalizeError)?;
                     let mut spans = Vec::with_capacity(spans_items.len());
@@ -502,7 +511,7 @@ pub fn decode(
                             Err(PErr::Permanent) => Err(PermanentReject::Record),
                         });
                     }
-                    scopes.push(TracesScope { spans });
+                    scopes.push(TracesScope { spans, profile_key });
                 }
                 resources.push(TracesResource { resource, scopes });
             }
@@ -527,7 +536,7 @@ pub fn decode(
                     let Value::Object(scope_metrics) = scope_item else {
                         return Err(NormalizeError);
                     };
-                    decode_scope(
+                    let profile_key = decode_scope(
                         scope_metrics.get("scope").and_then(Value::as_object),
                         limits,
                     )
@@ -542,7 +551,10 @@ pub fn decode(
                         metrics
                             .push(decode_metric(metric_obj, limits).map_err(|_| NormalizeError)?);
                     }
-                    scopes.push(MetricsScope { metrics });
+                    scopes.push(MetricsScope {
+                        metrics,
+                        profile_key,
+                    });
                 }
                 resources.push(MetricsResource { resource, scopes });
             }

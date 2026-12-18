@@ -12,6 +12,7 @@ use crate::correlation::{
     valid_step, valid_token_type, ContextValue,
 };
 use crate::error::TraceError;
+use crate::profile::{self, ProfileReason};
 use crate::trace1::{normalize_value, Event, IngestMode};
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,9 @@ pub struct LogRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct LogsScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub records: Vec<Result<LogRecord, PermanentReject>>,
 }
 
@@ -87,6 +91,9 @@ pub struct SpanRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct TracesScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub spans: Vec<Result<SpanRecord, PermanentReject>>,
 }
 
@@ -140,6 +147,9 @@ pub struct Metric {
 
 #[derive(Clone, Debug, Default)]
 pub struct MetricsScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub metrics: Vec<Metric>,
 }
 
@@ -206,6 +216,8 @@ pub struct NormalizedBatch {
     pub events: Vec<Event>,
     pub rejected: u64,
     pub had_records: bool,
+    /// R6.3.1 profile rejections (one fixed reason per rejected record; included in `rejected`).
+    pub profile_rejects: Vec<ProfileReason>,
 }
 
 #[derive(Clone, Debug)]
@@ -587,6 +599,7 @@ fn normalize_one(
     value: Value,
     config: &AllowConfig,
     pair: &(String, String),
+    profile_rejects: &mut Vec<ProfileReason>,
 ) -> Result<Event, PermanentReject> {
     normalize_value(
         value,
@@ -594,7 +607,78 @@ fn normalize_one(
         IngestMode::Common,
         Some((pair.0.as_str(), pair.1.as_str())),
     )
-    .map_err(|_| PermanentReject::Record)
+    .map_err(|error| {
+        if let Some(reason) = error.profile_reason() {
+            profile_rejects.push(reason);
+        }
+        PermanentReject::Record
+    })
+}
+
+/// Per resource/scope profile flags for OTLP records.
+#[derive(Clone, Copy)]
+struct ProfileScope {
+    /// Resource or instrumentation scope carries an exclusive key: reject every record.
+    reject_all: bool,
+    /// Raw resource `tracepatrol.harness`/`actor` have exact type/domain (no `other` mapping).
+    resource_context_exact: bool,
+}
+
+fn resource_context_exact(resource: Option<&Resource>) -> bool {
+    let Some(resource) = resource else {
+        return true;
+    };
+    let mut map = Map::new();
+    for attr in &resource.attributes {
+        if attr.key == "tracepatrol.harness" || attr.key == "tracepatrol.actor" {
+            if map.contains_key(&attr.key) {
+                return false;
+            }
+            map.insert(attr.key.clone(), attr_to_json(attr).unwrap_or(Value::Null));
+        }
+    }
+    profile::check_raw_context_values(&map).is_ok()
+}
+
+/// True when OTLP resource attributes carry a Patrol-exclusive key. Profile keys are only
+/// admitted on record/point attributes; a resource-level key rejects every record under it.
+fn resource_has_profile_key(resource: Option<&Resource>) -> bool {
+    resource.is_some_and(|resource| {
+        resource
+            .attributes
+            .iter()
+            .any(|attr| profile::is_exclusive_key(&attr.key))
+    })
+}
+
+/// Profile validation over the RAW record attributes, before context resolution drops invalid
+/// context values (so an invalid `run_id` on a profile record is counted, not silently dropped).
+fn profile_precheck(
+    attrs: &[Attr],
+    scope: ProfileScope,
+    context_layers: [&ContextLayer; 2],
+) -> Result<(), ProfileReason> {
+    let has_key = attrs
+        .iter()
+        .any(|attr| profile::is_exclusive_key(&attr.key));
+    if scope.reject_all {
+        return Err(ProfileReason::ShapeInvalid);
+    }
+    if !has_key {
+        return Ok(());
+    }
+    if !scope.resource_context_exact {
+        return Err(ProfileReason::ShapeInvalid);
+    }
+    let mut map = Map::new();
+    for attr in attrs {
+        if map.contains_key(&attr.key) {
+            return Err(ProfileReason::ShapeInvalid);
+        }
+        map.insert(attr.key.clone(), attr_to_json(attr).unwrap_or(Value::Null));
+    }
+    profile::check_attrs(&map, None, true)?;
+    profile::check_context_layers(context_layers)
 }
 
 fn push_service(map: &mut Map<String, Value>, service: &Option<String>) {
@@ -622,6 +706,7 @@ fn normalize_logs(
     let mut events = Vec::new();
     let mut rejected = 0u64;
     let mut had_records = false;
+    let mut profile_rejects = Vec::new();
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
         let resource_context = resource
             .resource
@@ -629,7 +714,13 @@ fn normalize_logs(
             .map(|res| otlp_context_from_attrs(&res.attributes))
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
+        let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for record in &scope.records {
                 had_records = true;
                 let record = match record {
@@ -677,6 +768,15 @@ fn normalize_logs(
                     }
                     _ => {}
                 }
+                if let Err(reason) = profile_precheck(
+                    &record.attributes,
+                    profile_scope,
+                    [&resource_context, header_context],
+                ) {
+                    rejected += 1;
+                    profile_rejects.push(reason);
+                    continue;
+                }
                 let (attrs, context) =
                     prepare_record_context(&record.attributes, &resource_context, header_context)?;
                 map.insert("attributes".to_string(), attributes_json(&attrs));
@@ -686,6 +786,7 @@ fn normalize_logs(
                     Value::Object(map),
                     config,
                     &(project.clone(), repository.clone()),
+                    &mut profile_rejects,
                 ) {
                     Ok(event) => events.push(event),
                     Err(_) => rejected += 1,
@@ -697,6 +798,7 @@ fn normalize_logs(
         events,
         rejected,
         had_records,
+        profile_rejects,
     })
 }
 
@@ -744,6 +846,7 @@ fn normalize_traces(
     let mut events = Vec::new();
     let mut rejected = 0u64;
     let mut had_records = false;
+    let mut profile_rejects = Vec::new();
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
         let resource_context = resource
             .resource
@@ -751,7 +854,13 @@ fn normalize_traces(
             .map(|res| otlp_context_from_attrs(&res.attributes))
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
+        let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for span in &scope.spans {
                 had_records = true;
                 let span = match span {
@@ -838,6 +947,15 @@ fn normalize_traces(
                 if !links.is_empty() {
                     map.insert("links".to_string(), Value::Array(links));
                 }
+                if let Err(reason) = profile_precheck(
+                    &span.attributes,
+                    profile_scope,
+                    [&resource_context, header_context],
+                ) {
+                    rejected += 1;
+                    profile_rejects.push(reason);
+                    continue;
+                }
                 let (attrs, context) =
                     prepare_record_context(&span.attributes, &resource_context, header_context)?;
                 map.insert("attributes".to_string(), attributes_json(&attrs));
@@ -847,6 +965,7 @@ fn normalize_traces(
                     Value::Object(map),
                     config,
                     &(project.clone(), repository.clone()),
+                    &mut profile_rejects,
                 ) {
                     Ok(event) => events.push(event),
                     Err(_) => rejected += 1,
@@ -858,6 +977,7 @@ fn normalize_traces(
         events,
         rejected,
         had_records,
+        profile_rejects,
     })
 }
 
@@ -874,7 +994,17 @@ fn normalize_metric_point(
     config: &AllowConfig,
     resource_context: &ContextLayer,
     header_context: &ContextLayer,
+    profile_scope: ProfileScope,
+    profile_rejects: &mut Vec<ProfileReason>,
 ) -> Result<Option<Event>, NormalizeError> {
+    if let Err(reason) = profile_precheck(
+        &point.attributes,
+        profile_scope,
+        [resource_context, header_context],
+    ) {
+        profile_rejects.push(reason);
+        return Ok(None);
+    }
     let value = match &point.value {
         PointValue::Int(number) => number.to_string(),
         PointValue::Double(number) => match canonical_f64_decimal(*number) {
@@ -923,6 +1053,7 @@ fn normalize_metric_point(
         Value::Object(map),
         config,
         &(project.to_string(), repository.to_string()),
+        profile_rejects,
     )
     .ok())
 }
@@ -946,6 +1077,7 @@ fn normalize_metrics(
     let mut events = Vec::new();
     let mut rejected = 0u64;
     let mut had_records = false;
+    let mut profile_rejects = Vec::new();
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
         let resource_context = resource
             .resource
@@ -953,7 +1085,13 @@ fn normalize_metrics(
             .map(|res| otlp_context_from_attrs(&res.attributes))
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
+        let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for metric in &scope.metrics {
                 match &metric.data {
                     MetricData::Unsupported { point_count } => {
@@ -984,6 +1122,8 @@ fn normalize_metrics(
                                 config,
                                 &resource_context,
                                 header_context,
+                                profile_scope,
+                                &mut profile_rejects,
                             )? {
                                 Some(event) => events.push(event),
                                 None => rejected += 1,
@@ -1025,6 +1165,8 @@ fn normalize_metrics(
                                 config,
                                 &resource_context,
                                 header_context,
+                                profile_scope,
+                                &mut profile_rejects,
                             )? {
                                 Some(event) => events.push(event),
                                 None => rejected += 1,
@@ -1039,5 +1181,6 @@ fn normalize_metrics(
         events,
         rejected,
         had_records,
+        profile_rejects,
     })
 }

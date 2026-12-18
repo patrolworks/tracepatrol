@@ -1,0 +1,7 @@
+[
+  {
+    "canonical": "{\"attributes\":{\"tracepatrol.step\":\"review\"},\"event_time\":1700000000000000003,\"harness\":\"codex\",\"id\":\"3a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\"}",
+    "export_store0_seq1_obs2": "{\"attributes\":{\"tracepatrol.step\":\"review\"},\"event_time\":1700000000000000003,\"harness\":\"codex\",\"id\":\"3a0b0c0d0e0f00112233445566778899\",\"kind\":\"log\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"schema\":\"trace/1\",\"store\":{\"observed_at\":2,\"seq\":1,\"store_id\":\"00000000000000000000000000000000\"}}",
+    "hash": "a1e7f10e29f9edaaa3ae1e7f9e54bdea7da8a106ad0c6c413189abfa682d3f5d"
+  }
+]
