@@ -7,8 +7,9 @@ lean. Details and checklists are normative in the linked docs.
 
 1. [README.md](README.md) — overview, quickstart and layout.
 2. [docs/STANDARDS.md](docs/STANDARDS.md) — common structure, directory, documentation, testing and security standards.
-3. Project docs when present: `docs/CONTRACT.md` (normative interfaces), `docs/ARCHITECTURE.md`/`docs/ADRs/`,
-   `docs/TESTING.md`, `docs/SECURITY.md` (not present at this head; future cards add them when applicable).
+3. Project docs: [docs/CONTRACT.md](docs/CONTRACT.md) (normative interfaces), [docs/OPERATIONS.md](docs/OPERATIONS.md),
+   [docs/ADAPTERS.md](docs/ADAPTERS.md). Absent/future at this head: `docs/ARCHITECTURE.md`/`docs/ADRs/`,
+   `docs/TESTING.md`, `docs/SECURITY.md` and `docs/PATROL-EVENTS.md` (R6.3.1 PR #5, when merged).
 4. Internal contributors: the private logbook `patrolworks/patrol-logbook` (README, HANDOFF, `docs/PADROES.md`,
    `docs/DECISOES.md`, active card). PM decisions override.
 
@@ -34,12 +35,16 @@ lean. Details and checklists are normative in the linked docs.
   files.
 - **Tests/CI:** deterministic synthetic fixtures; no external network/live services, paid model calls or real
   credentials in tests; loopback (`127.0.0.1`/`::1`) is allowed where required; CI may acquire pinned/verified
-  toolchain/deps/tools (pins/checksums; offline where applicable). Negative and mutation proofs for invariants;
-  run CI-exact commands (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace --locked`, repo scripts/ci) plus local supplementary build/doc/release when applicable,
-  hygiene (gitleaks, machine-paths, deps/licenses); CI Ubuntu green on head and on `main` after merge; flaky tests
-  are bugs (no blind retry or sleep); concurrency/timer tests 20x isolated + 3 parallel suites; no tiered/
-  `continue-on-error`/unauthorized self-hosted CI.
+  toolchain/deps/tools (pins/checksums; offline where applicable). Negative and mutation proofs for invariants.
+  CI workflow `.github/workflows/ci.yml` is authoritative; in tracepatrol its real gates are `cargo fmt --all --
+  --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`,
+  `cargo build --workspace --locked`, `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`,
+  CLI smoke (`cargo run --locked -- --version` / binary `--version`) and `scripts/ci/*` (hygiene, machine-paths,
+  gitleaks/deps, fixtures); build/doc/`--version` are real CI gates here, not merely local supplementary. Other
+  repos may use their workflow's exact command set; run the exact CI commands plus any local supplementary gate.
+  CI Ubuntu green on head and on `main` after merge; flaky tests are bugs (no blind retry or sleep);
+  concurrency/timer tests 20x isolated + 3 parallel suites; no tiered/`continue-on-error`/unauthorized self-hosted
+  CI.
 - **Security:** never commit or print secrets, tokens, canaries, PII or machine paths in code/docs/fixtures/tests/
   logs/DTO/errors/argv/env/body/PR; keys/token files 0600 (owner/nlink/nofollow); declare `local-trusted` vs
   `sandbox`; no silent fallback (missing required capability refuses at admission); no `unsafe`, new deps,

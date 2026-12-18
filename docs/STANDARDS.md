@@ -78,12 +78,16 @@ and are linked from its [AGENTS.md](../AGENTS.md); see [README.md](../README.md)
 - **Layers:** unit + integration/conformance + negative/error/limit tests + mutation proofs for invariants (each
   critical guard/refusal has a negative test that fails when the guard is removed); blind/security canaries where
   applicable.
-- **Exact CI vs local gate:** CI workflow is authoritative; e.g. it runs `cargo fmt --all -- --check`,
-  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and repo scripts/ci
-  (hygiene, machine-paths, gitleaks, deps/licenses, fixtures/manifests). Local supplementary gate may also run
-  `cargo build --locked`, `cargo doc --no-deps`, release/`--version`; do not claim `--all-features` unless the repo
-  CI/scripts use it. CI `ubuntu-latest` must be green on the reviewed head; local matching macOS gate required;
-  hosted macOS waiver only with PM/SHA recorded.
+- **Exact CI vs local gate:** `.github/workflows/ci.yml` (and `scripts/ci/*`) is authoritative. In tracepatrol
+  the real CI gates include `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --
+  -D warnings`, `cargo test --workspace --locked`, `cargo build --workspace --locked`, `cargo doc --workspace
+  --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, CLI smoke (`--version`) and `scripts/ci/*` hygiene/
+  machine-paths/gitleaks/deps/fixtures. Build, doc and `--version` are genuine CI steps here, not merely local
+  supplementary; other repos use their workflow's exact command set (common examples: `cargo fmt --all --
+  --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, repo
+  scripts/ci). Run the exact CI commands plus any local supplementary checks (e.g. release build); do not claim
+  `--all-features` unless CI/scripts use it. CI `ubuntu-latest` must be green on the reviewed head; local
+  matching macOS gate required; hosted macOS waiver only with PM/SHA recorded.
 - **Waiver/failed steps:** a PM/SHA waiver applies only to pending/queued hosted macOS jobs, never to a failed step;
   Ubuntu CI must be green on the exact head; after squash, wait/verify green CI on the new `main` SHA before the
   next merge; never merge with red/cancelled main CI.
