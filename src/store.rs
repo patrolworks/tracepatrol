@@ -306,7 +306,7 @@ impl Writer {
         if self.wal_size()? >= WAL_BUDGET_BYTES {
             let (busy, _log, _checkpointed): (i64, i64, i64) =
                 self.conn
-                    .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
             let _ = busy;
@@ -318,6 +318,17 @@ impl Writer {
     }
 
     pub fn ingest_batch(&mut self, events: &[Event]) -> Result<IngestSummary, TraceError> {
+        self.ingest_batch_with_deadline(events, None)
+    }
+
+    pub fn ingest_batch_with_deadline(
+        &mut self,
+        events: &[Event],
+        deadline: Option<Instant>,
+    ) -> Result<IngestSummary, TraceError> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(TraceError::Timeout);
+        }
         if events.is_empty() {
             return Ok(IngestSummary::default());
         }
@@ -440,6 +451,9 @@ impl Writer {
             params![meta.next_seq as i64, meta.min_available_seq as i64],
         )?;
         validate_repository_invariants_for(&tx, &touched_repositories)?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(TraceError::Timeout);
+        }
         tx.commit()?;
         validate_repository_invariants_for(&self.conn, &touched_repositories)?;
         Ok(summary)

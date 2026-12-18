@@ -150,3 +150,87 @@ hygiene, machine-path cleanliness and the pinned dependency policy.
 
 MIT — see [LICENSE](LICENSE). Third-party notices are recorded in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Local OTLP/HTTP receiver (R6.1.2)
+
+`tracepatrol` includes an optional local-only OTLP/HTTP receiver using the same `trace/1`
+redaction/normalization and SQLite store pipeline (no duplicate rules). The listener accepts only
+literal loopback binds (`127.0.0.1` or `::1`); any other bind fails startup. There is no TLS,
+external network, Collector, SDK, gRPC/`tonic`, or cloud integration.
+
+```sh
+# 1) Generate the mandatory local bearer token file (state-dir/auth.token, mode 0600;
+#    the secret is never printed to stdout/stderr/argv/logs).
+tracepatrol token --state-dir state
+
+# 2) Start the receiver (holds the writer lock while running).
+tracepatrol serve --state-dir state --bind 127.0.0.1 --port 4318 \
+  --allow-pair patrolworks:tracepatrol \
+  [--default-project patrolworks --default-repository tracepatrol]
+
+# 3) Synthetic env-style smoke (no global emitter configuration):
+#    OTEL_RESOURCE_ATTRIBUTES="tracepatrol.project=patrolworks,tracepatrol.repository=tracepatrol"
+#    OTEL_EXPORTER_OTLP_HEADERS="X-Tracepatrol-Project=patrolworks,X-Tracepatrol-Repository=tracepatrol"
+curl -sS -X POST http://127.0.0.1:4318/v1/logs \
+  -H "Authorization: Bearer $(cat state/auth.token)" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Tracepatrol-Project: patrolworks' \
+  -H 'X-Tracepatrol-Repository: tracepatrol' \
+  -d '{"resourceLogs":[]}'
+```
+
+- **Auth is mandatory by default:** `Authorization: Bearer <token>`, constant-time digest
+  comparison (`subtle`), secret buffers wrapped in `zeroize::Zeroizing`; CLI file ingest does not
+  use the token. `--local-trusted` opt-out is not enabled in this slice (requires PM acceptance).
+- **Host/Origin:** `Host` must be the bind IP (optional matching port); any `Origin` header returns
+  403; `Forwarded`/`X-Forwarded-*` are ignored. CORS is not enabled.
+- **Endpoints:** `POST /v1/logs`, `/v1/metrics`, `/v1/traces`; `GET /healthz` and `/readyz`
+  return static local JSON without sensitive data.
+- **Media types/encoding:** `application/json` or `application/x-protobuf` (else 415);
+  `Content-Encoding` `identity`/`gzip` (else 415). Gzip is single-member, bounded/CRC checked,
+  expanded <= 16 MiB, with bomb/multi-member/trailing/truncated bodies rejected.
+- **Identification precedence (atomic per request):** resource attributes
+  `tracepatrol.project`/`tracepatrol.repository` > headers `X-Tracepatrol-Project`/
+  `X-Tracepatrol-Repository` > explicit `--default-project`/`--default-repository`. Half pairs,
+  resource/header conflicts, disallowed `allowed_pairs`, or any invalid resource in a
+  multi-resource request return 400 with zero persistence for the whole request.
+- **Signals:** logs (severity mapped to status; body/severity text/unknown fields dropped),
+  spans (IDs/status/duration/error mapping; events/opaque attrs dropped; links IDs only), metrics
+  (Gauge/Sum only; `is_monotonic`, `start_time_unix_nano`, `flags` as trace/1 columns/hash inputs,
+  never attributes; histogram/exponential/summary/exemplars are rejected explicitly and counted
+  per data point in `rejected_data_points`).
+- **Values:** sum/gauge `asInt` exact and `asDouble` shortest-round-trip canonical decimal;
+  JSON and protobuf produce the same canonical ingress hash; missing/both/invalid/NaN/Inf values
+  are permanent point rejections.
+- **Responses:** success 200 only after commit; empty valid request returns empty response;
+  partial permanent rejections return 200 + official `partialSuccess` fields
+  (`rejected_log_records`, `rejected_spans`, `rejected_data_points`); if zero records are
+  accepted the whole request returns 400 with zero effect. Errors serialize a sanitized Status in
+  the same media type; 429/503 include numeric `Retry-After`.
+- **Limits (hard max, configurable only lower via `serve --max-*`):** headers 16 KiB, wire 4 MiB,
+  expanded 16 MiB, 8 active + 32 queued + 64 bounded connections, global byte budget 32 MiB
+  reserved before body read/inflate/decode, deadline 10 s (also header/body read timeout),
+  records/request 2048, attrs/record 128, string 4 KiB, AnyValue depth 8, response 1 MiB;
+  query page default 200/max 1000, tail max 1000. Completed handles are cleaned from all positions and new connections above the cap are closed/refused bounded without evicting active or keep-alive connections; accept errors back off without terminating the receiver.
+- **Deadline/commit:** a request that expires before commit rolls back with 503 + `Retry-After`;
+  once commit completes the response is 200/partial success and never a zero-effect 4xx/503.
+  Queue/byte-budget/storage pressure fails bounded with 429/503; WAL budget remains 64 MiB and a
+  stalled reader makes writes fail 503 without unbounded WAL growth until released. Response-size
+  limits are checked before commit, so an over-limit response never commits then returns 503.
+  Storage/writer conflicts inside an OTLP batch (for example a divergent duplicate span or a
+  repository-owner conflict) reject the entire request with 400 and zero persistence, including
+  otherwise valid records in that batch; per-record normalization failures are partialSuccess.
+  Persistence runs on a blocking worker (`spawn_blocking`); SIGTERM/graceful drain is not
+  implemented in this slice (tracked for R6.2/backlog; process exit relies on SQLite WAL recovery).
+- **Optional sidecar:** an OpenTelemetry Collector may be run separately and pointed at this
+  receiver as a local alternative; it is not bundled, downloaded, or required. Real emitter
+  configurations for Claude/Codex/Grok/OpenCode/Agy are R6.2 (outside this PR).
+
+### Vendored OTLP proto
+
+`src/otlp/proto/` and `src/otlp/generated/` vendor `open-telemetry/opentelemetry-proto` v1.12.0
+commit `ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0` (Apache-2.0; `LICENSE`, `NOTICE` and SHA-256
+`MANIFEST.sha256` alongside the generated Rust). Builds compile the generated Rust without
+`protoc`, network or `prost-build`; `scripts/gen-otlp.sh` pins protoc 36.0 and the separate
+gen-only `prost-build =0.14.6` project for reproducible regeneration. CI checks the manifest,
+license notices and dependency policy.
