@@ -66,9 +66,13 @@ for line in ["log_guardian_assessments = false","log_user_prompt = false","max_b
     if line not in codex:
         fail(f"codex template missing {line}")
 grok = (templates / "grok.env.example").read_text()
-for line in ["GROK_EXTERNAL_OTEL=1","OTEL_LOGS_EXPORTER=otlp","OTEL_METRICS_EXPORTER=otlp","http/protobuf","OTEL_LOG_USER_PROMPTS=0"]:
+for line in ["# GROK_EXTERNAL_OTEL=1","# OTEL_LOGS_EXPORTER=otlp","# OTEL_METRICS_EXPORTER=otlp","# OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf","OTEL_LOG_USER_PROMPTS=0","GROK_EXTERNAL_OTEL=0"]:
     if line not in grok:
         fail(f"grok template missing {line}")
+for raw_line in grok.splitlines():
+    line = raw_line.strip()
+    if line and not line.startswith("#") and "GROK_EXTERNAL_OTEL=1" in line:
+        fail("grok template native OTLP must stay disabled/commented by default")
 for template in templates.iterdir():
     if not template.is_file():
         continue

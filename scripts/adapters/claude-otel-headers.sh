@@ -38,6 +38,6 @@ fi
 token="$(tr -d '\r\n' < "$file")"
 [ -n "$token" ] || reject
 case "$token" in
-    *[[:space:]]*|*[[:cntrl:]]*) reject ;;
+    *[!A-Za-z0-9_-]*) reject ;;
 esac
 printf '{"Authorization":"Bearer %s"}\n' "$token"

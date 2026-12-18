@@ -23,6 +23,8 @@ pr=""
 run_id=""
 outcome="ok"
 event_only=0
+harness_set=0
+profile_set=0
 allow_pairs=()
 command=()
 
@@ -33,9 +35,9 @@ while [ $# -gt 0 ]; do
         --project) [ $# -ge 2 ] || usage; project="$2"; shift 2 ;;
         --repository) [ $# -ge 2 ] || usage; repository="$2"; shift 2 ;;
         --allow-pair) [ $# -ge 2 ] || usage; allow_pairs+=("$2"); shift 2 ;;
-        --harness) [ $# -ge 2 ] || usage; harness="$2"; shift 2 ;;
+        --harness) [ $# -ge 2 ] || usage; [ "$harness_set" -eq 0 ] || usage; harness="$2"; harness_set=1; shift 2 ;;
         --actor) [ $# -ge 2 ] || usage; actor="$2"; shift 2 ;;
-        --profile) [ $# -ge 2 ] || usage; profile="$2"; shift 2 ;;
+        --profile) [ $# -ge 2 ] || usage; [ "$profile_set" -eq 0 ] || usage; profile="$2"; profile_set=1; shift 2 ;;
         --step) [ $# -ge 2 ] || usage; step="$2"; shift 2 ;;
         --card) [ $# -ge 2 ] || usage; card="$2"; shift 2 ;;
         --issue) [ $# -ge 2 ] || usage; issue="$2"; shift 2 ;;
@@ -59,7 +61,13 @@ generate_run_id() {
     od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
 }
 
-if ! [[ "$run_id" =~ ^[0-9a-f]{32}$ ]]; then
+# Precedence: valid --run-id > valid inherited TRACEPATROL_RUN_ID > fresh CSPRNG.
+caller_run_id="$run_id"
+if [[ "$caller_run_id" =~ ^[0-9a-f]{32}$ ]]; then
+    run_id="$caller_run_id"
+elif [[ "${TRACEPATROL_RUN_ID:-}" =~ ^[0-9a-f]{32}$ ]]; then
+    run_id="${TRACEPATROL_RUN_ID}"
+else
     run_id="$(generate_run_id)"
 fi
 
@@ -117,8 +125,29 @@ case "$profile" in
     grok) clean_env+=("GROK_EXTERNAL_OTEL=0") ;;
 esac
 
-env "${clean_env[@]}" "${command[@]}"
-child_status=$?
+child_pid=""
+forward_signal() {
+    local signal_name="$1"
+    if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
+        kill -s "$signal_name" "$child_pid" 2>/dev/null || true
+    fi
+}
+trap 'forward_signal TERM' TERM
+trap 'forward_signal INT' INT
+trap 'forward_signal HUP' HUP
+
+env "${clean_env[@]}" "${command[@]}" <&0 &
+child_pid=$!
+child_status=0
+while true; do
+    wait "$child_pid"
+    wait_status=$?
+    if kill -0 "$child_pid" 2>/dev/null; then
+        continue
+    fi
+    child_status=$wait_status
+    break
+done
 if [ "$child_status" -eq 0 ]; then
     emit_flow "ok"
 else

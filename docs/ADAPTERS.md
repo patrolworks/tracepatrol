@@ -41,9 +41,15 @@ Each wrapper emits a start event (`outcome=unknown`) and a completion event (`ou
 with the same public `run_id`, card/issue/pr/step context, sanitizes inherited
 `TRACEPATROL_TOKEN`/OTLP header/endpoint/protocol/exporter/proxy overrides, forces content flags
 off, propagates public `TRACEPATROL_RUN_ID` to the child and preserves the child exit code.
-Telemetry failures/timeouts/skips never alter the caller exit code. If no valid 32-hex lowercase
-`run_id` is passed, the wrapper generates CSPRNG 16 bytes/32 hex per session (`/dev/urandom`);
-never use raw harness `session_id`.
+`run_id` precedence is valid `--run-id` > valid inherited `TRACEPATROL_RUN_ID` > fresh CSPRNG
+16 bytes/32 hex per session (`/dev/urandom`); an invalid source falls through to the next. This
+keeps nested wrappers/event-only flows on one run (never use raw harness `session_id`). Harness
+wrappers pin `--harness`/`--profile`; duplicate caller overrides are rejected as usage errors.
+On SIGTERM/SIGINT/SIGHUP the wrapper forwards the signal to the running child, waits for it and
+emits completion `outcome=error` (no orphan child). Telemetry failures/timeouts/skips never alter
+the caller exit code. Wrapper clears OTEL OTLP proxy override variables; it intentionally does
+not clear ordinary `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` inherited by the harness (traffic of the
+harness itself; token is never given to the child).
 
 ## Token, privacy, cleanup and transcript scan
 
@@ -67,7 +73,9 @@ never use raw harness `session_id`.
   copying them; any hit stops the pilot and removes the disposable store.
 - Helper limitation (experimental Claude `otelHeadersHelper`): helper is executable by the same
   UID; it only reads `auth.token` 0600 and prints the header JSON, so token secrecy against a
-  same-UID agent process is not claimed; enable only after version isolation validation.
+  same-UID agent process is not claimed; enable only after version isolation validation. It
+  rejects symlinks/loose mode and restricts token bytes to `[A-Za-z0-9_-]` before JSON
+  interpolation (no JSON injection).
 
 ## Synthetic fixtures
 
