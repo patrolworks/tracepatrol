@@ -497,37 +497,26 @@ async fn emit_total_wall_clock_cap_bounds_max_retries_and_timeout() {
     let event = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":1000}"#;
     let started = std::time::Instant::now();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_tracepatrol"))
-            .args([
-                "emit",
-                "--state-dir",
-                &state,
-                "--project",
-                "patrolworks",
-                "--repository",
-                "tracepatrol",
-                "--allow-pair",
-                "patrolworks:tracepatrol",
-                "--url",
-                &url,
-                "--timeout-ms",
-                "5000",
-                "--retries",
-                "5",
-                "--total-timeout-ms",
-                "150",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                child.stdin.as_mut().unwrap().write_all(event.as_bytes())?;
-                drop(child.stdin.take());
-                child.wait_with_output()
-            })
-            .unwrap()
+        let args = [
+            "emit",
+            "--state-dir",
+            &state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "5000",
+            "--retries",
+            "5",
+            "--total-timeout-ms",
+            "150",
+        ];
+        run_bin_env(&args, event.as_bytes(), &[])
     })
     .await
     .unwrap();
