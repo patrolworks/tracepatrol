@@ -163,7 +163,8 @@ else
 fi
 if [ "$received_signal" = "INT" ]; then
     trap - INT QUIT TERM HUP
-    kill -s INT "$$" 2>/dev/null || true
-    exit 130
+    # exec a tiny perl process that re-raises SIGINT on the wrapper PID so the shell exits
+    # deterministically by signal 2 (rc -2) rather than a timing-dependent 130 fallback.
+    exec perl -e '$SIG{INT} = "DEFAULT"; kill 2, $$; exit 130;'
 fi
 exit "$child_status"
