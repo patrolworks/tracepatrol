@@ -78,8 +78,13 @@ pub fn write_allowlists(state: &Path, entries: &[&str]) {
 }
 
 pub fn run_bin(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tracepatrol"))
-        .args(args)
+    run_bin_env(args, stdin, &[])
+}
+
+pub fn run_bin_env(args: &[&str], stdin: &[u8], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tracepatrol"));
+    command.args(args).envs(envs.iter().copied());
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -52,6 +52,10 @@ Create mode-0600 files inside the state directory:
   mismatched store id -> `store_id_mismatch`; deadline -> `timeout`.
 - No external network, TLS, cloud exporters, UI, MCP server, or backup command exists in this
   slice. Backups are out of scope for the first slice; never copy an open SQLite database.
+- Schema note: the pre-release schema checksum changed after r1 head `277b5ae` to add the
+  repository-owner registry/index; older pre-release stores fail closed and must be recreated.
+  Open invariant validation is O(N) with the repository index; ingest checks only the batch's
+  repositories. Incremental collector-scale validation is a note for R6.1.2.
 - Known limitations: merged-span exports carry the current status and cannot reconstruct the
   original pre-merge ingress hash; static `immutable=1` read-only opens may miss a writer that
   starts in the narrow check-to-open window (no corruption; next open/page refreshes snapshot).

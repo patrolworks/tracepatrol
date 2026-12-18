@@ -132,6 +132,12 @@ hygiene, machine-path cleanliness and the pinned dependency policy.
 
 ## Known limitations
 
+- Pre-release schema note: the schema checksum changed after the r1 review head `277b5ae`
+  (added the persistent repository-owner registry and its events index). Stores created by
+  earlier pre-release builds fail closed as unknown schema and must be recreated.
+- Repository-invariant validation on open scans events/registry (indexed by repository); ingest
+  revalidates only repositories touched by the batch. Incremental validation at collector scale is
+  noted for R6.1.2.
 - Exporting a span after a status merge emits the current merged status. The stored replay hash
   remains the original ingress hash; round-tripping that exported line into a fresh store keeps
   the merged status, while importing it into the same store is accepted as same-status replay.

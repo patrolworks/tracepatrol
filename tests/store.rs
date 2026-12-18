@@ -692,3 +692,112 @@ fn repository_owner_is_unique_across_invocations_config_edits_and_prune() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["project"], "alpha");
 }
+
+#[test]
+fn cli_uses_effective_uid_regardless_of_home_directory() {
+    let expected_uid = tracepatrol::fsutil::current_uid().unwrap();
+    // Prefer HOME directories owned by another uid (root-owned on non-root CI), including "/".
+    let mut homes: Vec<String> = ["/", "/private/var/root", "/root"]
+        .into_iter()
+        .filter(|home| {
+            fs::metadata(home)
+                .map(|meta| meta.uid() != expected_uid)
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
+        .collect();
+    if homes.is_empty() {
+        homes.push("/".to_string());
+    }
+    let dir = TestDir::new("home-independent-uid");
+    let line = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":1,"id":"f00d0001"}"#;
+    for (index, home) in homes.iter().enumerate() {
+        let state = dir.path.join(format!("state-{index}"));
+        let output = run_bin_env(
+            &[
+                "ingest",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--project",
+                "patrolworks",
+                "--repository",
+                "tracepatrol",
+                "--allow-pair",
+                "patrolworks:tracepatrol",
+            ],
+            line.as_bytes(),
+            &[("HOME", home.as_str())],
+        );
+        assert!(
+            output.status.success(),
+            "ingest with HOME={home} must use the real process uid: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(json_line(&output.stdout)["accepted"], 1);
+        let state_meta = fs::symlink_metadata(&state).unwrap();
+        assert_eq!(state_meta.uid(), expected_uid);
+        assert_eq!(state_meta.permissions().mode() & 0o777, 0o700);
+        let db_meta = fs::symlink_metadata(state.join("trace.db")).unwrap();
+        assert_eq!(db_meta.uid(), expected_uid);
+        assert_eq!(db_meta.permissions().mode() & 0o777, 0o600);
+        let query = run_bin_env(
+            &["query", "--state-dir", state.to_str().unwrap()],
+            b"",
+            &[("HOME", home.as_str())],
+        );
+        assert!(
+            query.status.success(),
+            "query with HOME={home} must use the real process uid: {}",
+            String::from_utf8_lossy(&query.stderr)
+        );
+        assert_eq!(json_lines(&String::from_utf8_lossy(&query.stdout)).len(), 1);
+    }
+}
+
+#[test]
+fn tampered_repository_invariants_fail_closed_on_read_query_and_export() {
+    let dir = TestDir::new("tampered-repo-invariant");
+    let state = dir.state_dir();
+    write_allowed_pairs(&state, &["alpha:sharedrepo"]);
+    let ingest = ingest_pair_event(&state, "alpha", "sharedrepo", "77770001", false);
+    assert!(ingest.status.success());
+
+    // Tamper the persisted owner registry so an existing event has no matching owner.
+    {
+        let conn = rusqlite::Connection::open(state.join("trace.db")).unwrap();
+        conn.execute(
+            "UPDATE repositories SET project = 'beta' WHERE repository = 'sharedrepo'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(matches!(Reader::open(&state), Err(TraceError::Database)));
+    assert!(matches!(Writer::open(&state), Err(TraceError::Database)));
+    let query = run_bin(&["query", "--state-dir", state.to_str().unwrap()], b"");
+    assert_eq!(error_code(&query), "database_error");
+    let export = run_bin(&["export", "--state-dir", state.to_str().unwrap()], b"");
+    assert_eq!(error_code(&export), "database_error");
+    let doctor = run_bin(&["doctor", "--state-dir", state.to_str().unwrap()], b"");
+    assert_eq!(error_code(&doctor), "database_error");
+
+    // Tamper event ownership instead: repository appears under alpha in registry but beta in events.
+    {
+        let conn = rusqlite::Connection::open(state.join("trace.db")).unwrap();
+        conn.execute(
+            "UPDATE repositories SET project = 'alpha' WHERE repository = 'sharedrepo'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE events SET project = 'beta' WHERE repository = 'sharedrepo'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(matches!(Reader::open(&state), Err(TraceError::Database)));
+    assert!(matches!(Writer::open(&state), Err(TraceError::Database)));
+    let query = run_bin(&["query", "--state-dir", state.to_str().unwrap()], b"");
+    assert_eq!(error_code(&query), "database_error");
+    let export = run_bin(&["export", "--state-dir", state.to_str().unwrap()], b"");
+    assert_eq!(error_code(&export), "database_error");
+}

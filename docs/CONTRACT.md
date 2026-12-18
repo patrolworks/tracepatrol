@@ -109,7 +109,12 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   the invariant before and after commit, and all open/validate paths fail closed if events mix
   projects under one repository or lack a matching owner. `allowed_pairs` config/flags also enforce
   repository uniqueness within each invocation, and the cross-invocation check covers config edits
-  and `--allow-pair` changes.
+  and `--allow-pair` changes. The schema checksum changed after the pre-release r1 review commit
+  `277b5ae` (repository-owner registry table/index added); stores created by pre-release builds
+  with an older checksum fail closed as unknown database schema and must be recreated.
+- Open validation scans events/registry for repository ownership O(N) with the
+  `events(repository, project)` index; ingest revalidation checks only repositories touched by the
+  batch. Scale-oriented incremental/collector validation is tracked as a note for R6.1.2/collector.
 - Cursor = last consumed `seq`, reads `seq > cursor`; valid iff `cursor >= last_pruned_seq`
   (`cursor == last_pruned_seq` valid). Expired cursor returns `cursor_expired`.
 - Export sessions fix initial high-water `H`; each page uses a fresh read-only snapshot and a

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,7 @@ CREATE UNIQUE INDEX events_span_unique
   ON events(project, repository, trace_id, span_id) WHERE kind = 'span';
 CREATE INDEX events_filter_idx ON events(seq, project, repository, kind);
 CREATE INDEX events_observed_idx ON events(observed_at, seq);
+CREATE INDEX events_repository_idx ON events(repository, project);
 "#;
 
 const EVENT_COLUMNS: &str = "seq, project, repository, kind, event_time, observed_at, event_id, ingress_hash, ingress_json, trace_id, span_id, parent_span_id, harness, actor, terminal, session_id, service, name, status, duration_ms, end_time, tokens_input, tokens_output, cost_amount, cost_currency, tool, outcome, error_type, metric_name, instrument, temporality, unit, value, is_monotonic, start_time_unix_nano, flags, attributes_json, links_json";
@@ -328,8 +329,10 @@ impl Writer {
         let mut meta = load_meta(&tx)?;
         let mut summary = IngestSummary::default();
         let mut inserted_seqs: Vec<u64> = Vec::new();
+        let mut touched_repositories: BTreeSet<(String, String)> = BTreeSet::new();
         for event in events {
             register_repository(&tx, &event.project, &event.repository)?;
+            touched_repositories.insert((event.repository.clone(), event.project.clone()));
             let ingress_json = event.canonical_ingress_json()?;
             let ingress_hash = sha256_hex(ingress_json.as_bytes());
             let existing_by_span = if event.kind == Kind::Span {
@@ -436,9 +439,9 @@ impl Writer {
             "UPDATE store_meta SET next_seq = ?1, min_available_seq = ?2 WHERE id = 1",
             params![meta.next_seq as i64, meta.min_available_seq as i64],
         )?;
-        validate_repository_invariants(&tx)?;
+        validate_repository_invariants_for(&tx, &touched_repositories)?;
         tx.commit()?;
-        validate_repository_invariants(&self.conn)?;
+        validate_repository_invariants_for(&self.conn, &touched_repositories)?;
         Ok(summary)
     }
 
@@ -920,6 +923,43 @@ fn register_repository(
             Ok(())
         }
     }
+}
+
+fn validate_repository_invariants_for(
+    conn: &Connection,
+    repositories: &BTreeSet<(String, String)>,
+) -> Result<(), TraceError> {
+    for (repository, project) in repositories {
+        let distinct_projects: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT project) FROM events WHERE repository = ?1",
+            params![repository],
+            |row| row.get(0),
+        )?;
+        if distinct_projects > 1 {
+            return Err(TraceError::Database);
+        }
+        let wrong_project: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM events WHERE repository = ?1 AND project <> ?2 LIMIT 1",
+                params![repository, project],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if wrong_project.is_some() {
+            return Err(TraceError::Database);
+        }
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT project FROM repositories WHERE repository = ?1",
+                params![repository],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() != Some(project.as_str()) {
+            return Err(TraceError::Database);
+        }
+    }
+    Ok(())
 }
 
 fn validate_repository_invariants(conn: &Connection) -> Result<(), TraceError> {

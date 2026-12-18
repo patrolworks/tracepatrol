@@ -13,23 +13,33 @@ pub fn current_uid() -> Result<u32, TraceError> {
     if let Some(uid) = UID.get() {
         return Ok(*uid);
     }
-    // Derive the expected owner from HOME metadata (or the current directory as a fallback)
-    // instead of creating a writable probe file in TMPDIR.
-    let metadata = std::env::var_os("HOME")
-        .and_then(|home| fs::metadata(home).ok())
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|cwd| fs::metadata(cwd).ok())
-        })
-        .ok_or(TraceError::Io)?;
-    let uid = metadata.uid();
+    // Measure the effective process uid by creating a file as this process in TMPDIR
+    // (HOME can point to another owner or be "/" and must never define identity).
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|_| TraceError::Io)?;
+    let probe = std::env::temp_dir().join(format!(
+        "tracepatrol-uid-{}-{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .open(&probe)?;
+    let meta = file.metadata()?;
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    let uid = meta.uid();
     let _ = UID.set(uid);
     Ok(uid)
 }
 
 pub fn validate_state_dir(path: &Path, create: bool) -> Result<(), TraceError> {
-    let uid = current_uid()?;
+    validate_state_dir_with_uid(path, create, current_uid()?)
+}
+
+fn validate_state_dir_with_uid(path: &Path, create: bool, uid: u32) -> Result<(), TraceError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -181,4 +191,41 @@ pub fn is_prohibited_secret_value(value: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_private_dir(label: &str) -> PathBuf {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "tracepatrol-fsutil-unit-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(random)
+        ));
+        let mut builder = DirBuilder::new();
+        builder.mode(STATE_DIR_MODE);
+        builder.create(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn state_dir_owner_mismatch_is_rejected() {
+        let dir = temp_private_dir("owner");
+        let real_uid = current_uid().unwrap();
+        assert!(validate_state_dir_with_uid(&dir, false, real_uid).is_ok());
+        let hostile_uid = if real_uid == u32::MAX {
+            0
+        } else {
+            real_uid + 1
+        };
+        assert!(matches!(
+            validate_state_dir_with_uid(&dir, false, hostile_uid),
+            Err(TraceError::Rejected("state directory owner mismatch"))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

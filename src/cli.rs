@@ -344,42 +344,7 @@ fn cmd_export(args: Vec<String>) -> Result<(), TraceError> {
     if let Some(raw) = &flags.output {
         let path = Path::new(raw);
         ensure_not_protected(path, &state_dir)?;
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(TraceError::Rejected("output must be a regular file"));
-                }
-                if meta.nlink() != 1 {
-                    return Err(TraceError::Rejected("output must not be hardlinked"));
-                }
-                Some(meta)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(TraceError::Io),
-        };
-        let _ = meta;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|_| TraceError::Io)?;
-        let temp_path = parent.join(format!(
-            ".tracepatrol-export-{}-{}.tmp",
-            std::process::id(),
-            hex::encode(nonce)
-        ));
-        let write_result = (|| -> Result<(), TraceError> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(FILE_MODE)
-                .open(&temp_path)
-                .map_err(|_| TraceError::Io)?;
-            let mut permissions = file.metadata().map_err(|_| TraceError::Io)?.permissions();
-            permissions.set_mode(FILE_MODE);
-            file.set_permissions(permissions)
-                .map_err(|_| TraceError::Io)?;
+        write_export_atomic(path, |file| {
             let mut emitted = 0usize;
             loop {
                 let page = session.next_page()?;
@@ -402,15 +367,8 @@ fn cmd_export(args: Vec<String>) -> Result<(), TraceError> {
                     break;
                 }
             }
-            file.flush().map_err(|_| TraceError::Io)?;
-            drop(file);
-            fs::rename(&temp_path, path).map_err(|_| TraceError::Io)?;
             Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        write_result?;
+        })?;
     } else {
         let mut emitted = 0usize;
         loop {
@@ -429,6 +387,56 @@ fn cmd_export(args: Vec<String>) -> Result<(), TraceError> {
         }
     }
     Ok(())
+}
+
+fn write_export_atomic<F>(path: &Path, write_body: F) -> Result<(), TraceError>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), TraceError>,
+{
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(TraceError::Rejected("output must be a regular file"));
+            }
+            if meta.nlink() != 1 {
+                return Err(TraceError::Rejected("output must not be hardlinked"));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(TraceError::Io),
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|_| TraceError::Io)?;
+    let temp_path = parent.join(format!(
+        ".tracepatrol-export-{}-{}.tmp",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+    let write_result = (|| -> Result<(), TraceError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&temp_path)
+            .map_err(|_| TraceError::Io)?;
+        let mut permissions = file.metadata().map_err(|_| TraceError::Io)?.permissions();
+        permissions.set_mode(FILE_MODE);
+        file.set_permissions(permissions)
+            .map_err(|_| TraceError::Io)?;
+        write_body(&mut file)?;
+        file.flush().map_err(|_| TraceError::Io)?;
+        drop(file);
+        fs::rename(&temp_path, path).map_err(|_| TraceError::Io)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
 }
 
 fn cmd_prune(args: Vec<String>) -> Result<(), TraceError> {
@@ -603,5 +611,71 @@ pub fn run_main() -> i32 {
             let _ = writeln!(io::stderr(), "{text}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "tracepatrol-cli-unit-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(random)
+        ));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&path).unwrap();
+        path
+    }
+
+    fn leftover_temps(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tracepatrol-export-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn export_atomic_preserves_target_and_removes_temp_on_mid_write_failure() {
+        let dir = temp_dir("atomic-fail");
+        let existing = dir.join("existing.jsonl");
+        fs::write(&existing, b"previous-complete-output\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = write_export_atomic(&existing, |file| {
+            writeln!(file, "partial-page-line").map_err(|_| TraceError::Io)?;
+            Err(TraceError::Timeout)
+        });
+        assert!(matches!(result, Err(TraceError::Timeout)));
+        assert_eq!(fs::read(&existing).unwrap(), b"previous-complete-output\n");
+        assert_eq!(
+            leftover_temps(&dir),
+            0,
+            "temp file must be removed on failure"
+        );
+
+        let fresh = dir.join("fresh.jsonl");
+        let result = write_export_atomic(&fresh, |file| {
+            writeln!(file, "partial-page-line").map_err(|_| TraceError::Io)?;
+            Err(TraceError::StorageFull)
+        });
+        assert!(matches!(result, Err(TraceError::StorageFull)));
+        assert!(!fresh.exists());
+        assert_eq!(
+            leftover_temps(&dir),
+            0,
+            "temp file must be removed on failure"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
