@@ -88,7 +88,8 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
 
 - One write owner acquires `writer.lock` with `std::fs::File::try_lock()` before opening SQLite;
   the file is regular 0600, single-link and never removed. `Writer` holds it until drop.
-- SQLite schema has fixed `application_id`, `schema_history(version, checksum, applied_at)`,
+- SQLite schema has fixed `application_id`, `schema_history(version, checksum, applied_at)`
+  (initial version 1; unknown versions/checksums fail closed until a versioned migration exists),
   `store_meta(store_id, next_seq, last_pruned_seq, min_available_seq)` and `events` with typed
   columns. `journal_mode=WAL`, `synchronous=FULL`, finite busy timeout, `journal_size_limit` and
   WAL budget 64 MiB.

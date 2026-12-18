@@ -348,6 +348,18 @@ fn protected_destination_and_input_alias_rejected() {
     );
     assert_eq!(error_code(&out_hardlink), "rejected");
 
+    let config_path = run_bin(
+        &[
+            "export",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--output",
+            state.join("allowed_pairs").to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(error_code(&config_path), "rejected");
+
     // Exporting to a normal file works; output is 0600.
     let good_out = dir.path.join("export.jsonl");
     let out_ok = run_bin(

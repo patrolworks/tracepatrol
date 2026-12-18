@@ -969,3 +969,27 @@ fn filters_scope_by_project_repository_and_kind() {
     );
     assert!(by_kind.trim().is_empty());
 }
+
+#[test]
+fn allowlist_fields_with_wrong_types_are_dropped_not_persisted() {
+    let mut config = config_for(
+        &[("patrolworks", "tracepatrol")],
+        &["safe-name", "safe-tool", "safe-service"],
+    );
+    config.allowed_sessions.insert("session-public".to_string());
+    config
+        .allowed_terminals
+        .insert("terminal-public".to_string());
+    let pair = Some(("patrolworks", "tracepatrol"));
+    let line = r#"{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":7,"id":"beef0001","name":{"nested":"drop"},"tool":123,"service":false,"session_id":["x"],"terminal":null,"unit":42}"#;
+    let event = normalize_json_line(line.as_bytes(), &config, IngestMode::Common, pair).unwrap();
+    assert!(event.name.is_none());
+    assert!(event.tool.is_none());
+    assert!(event.service.is_none());
+    assert!(event.session_id.is_none());
+    assert!(event.terminal.is_none());
+    assert!(event.unit.is_none());
+    let canonical = event.canonical_ingress_json().unwrap();
+    assert!(!canonical.contains("nested"));
+    assert!(!canonical.contains("safe-service"));
+}

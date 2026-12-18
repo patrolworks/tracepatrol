@@ -525,14 +525,12 @@ fn string_from_allowlist(
     obj: &Map<String, Value>,
     key: &'static str,
     config: &AllowConfig,
-) -> Result<Option<String>, TraceError> {
-    let Some(value) = opt_string(obj, key)? else {
-        return Ok(None);
-    };
+) -> Option<String> {
+    let value = obj.get(key)?.as_str()?;
     if config.is_allowed_name(value) && is_safe_admitted_value(value) {
-        Ok(Some(value.to_string()))
+        Some(value.to_string())
     } else {
-        Ok(None)
+        None
     }
 }
 
@@ -975,21 +973,21 @@ pub fn normalize_value(
         None | Some("unset") => None,
         Some(text) => Some(Status::parse(text).ok_or(TraceError::Rejected("status"))?),
     };
-    let terminal = match opt_string(&obj, "terminal")? {
+    let terminal = match obj.get("terminal").and_then(Value::as_str) {
         Some(text) if config.is_allowed_terminal(text) && is_safe_admitted_value(text) => {
             Some(text.to_string())
         }
         _ => None,
     };
-    let session_id = match opt_string(&obj, "session_id")? {
+    let session_id = match obj.get("session_id").and_then(Value::as_str) {
         Some(text) if config.is_allowed_session(text) && is_safe_admitted_value(text) => {
             Some(text.to_string())
         }
         _ => None,
     };
-    let service = string_from_allowlist(&obj, "service", config)?;
-    let name = string_from_allowlist(&obj, "name", config)?;
-    let tool = string_from_allowlist(&obj, "tool", config)?;
+    let service = string_from_allowlist(&obj, "service", config);
+    let name = string_from_allowlist(&obj, "name", config);
+    let tool = string_from_allowlist(&obj, "tool", config);
     let duration_ms = match obj.get("duration_ms") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -1139,9 +1137,6 @@ pub fn normalize_value(
             if obj.get(key).is_some_and(|v| !matches!(v, Value::Null)) {
                 return Err(TraceError::Rejected("metric field on non-metric event"));
             }
-        }
-        if obj.get("unit").is_some_and(|v| !matches!(v, Value::Null)) {
-            return Err(TraceError::Rejected("unit on non-metric event"));
         }
     }
     let event = Event {

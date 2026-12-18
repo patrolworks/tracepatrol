@@ -520,6 +520,8 @@ fn protected_paths(state_dir: &Path) -> Vec<PathBuf> {
         state_dir.join("trace.db-wal"),
         state_dir.join("trace.db-shm"),
         state_dir.join("writer.lock"),
+        state_dir.join("allowed_pairs"),
+        state_dir.join("allowlists"),
     ]
 }
 
