@@ -374,9 +374,7 @@ impl Writer {
             };
             match (existing_by_span, existing_by_id) {
                 (Some(span_row), Some(id_row)) if span_row.seq != id_row.seq => {
-                    return Err(TraceError::Conflict(
-                        "span identity and id point to different rows",
-                    ));
+                    return Err(TraceError::Conflict(crate::error::IDEMPOTENCY_SPAN_ID_ROWS));
                 }
                 (Some(row), _) => {
                     if !event.validates_span_duration() {
@@ -419,13 +417,13 @@ impl Writer {
                 }
                 (None, Some(row)) => {
                     if event.kind == Kind::Span {
-                        return Err(TraceError::Conflict("id already used by another event"));
+                        return Err(TraceError::Conflict(crate::error::IDEMPOTENCY_ID_REUSED));
                     }
                     if row.ingress_hash == ingress_hash {
                         summary.replayed += 1;
                         continue;
                     }
-                    return Err(TraceError::Conflict("id payload mismatch"));
+                    return Err(TraceError::Conflict(crate::error::IDEMPOTENCY_ID_MISMATCH));
                 }
                 (None, None) => {
                     if !event.validates_span_duration() {

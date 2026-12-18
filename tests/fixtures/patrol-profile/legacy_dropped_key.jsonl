@@ -1,0 +1,1 @@
+{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":1700000000000000003,"id":"3a0b0c0d0e0f00112233445566778899","harness":"codex","attributes":{"tracepatrol.stage":"build","tracepatrol.card_ref":"cr-0123456789abcdef0123456789abcdef","tracepatrol.step":"review"}}

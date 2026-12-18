@@ -1,0 +1,115 @@
+{
+ "resourceMetrics": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "tracepatrol.project",
+      "value": {
+       "stringValue": "patrolworks"
+      }
+     },
+     {
+      "key": "tracepatrol.repository",
+      "value": {
+       "stringValue": "tracepatrol"
+      }
+     },
+     {
+      "key": "tracepatrol.harness",
+      "value": {
+       "stringValue": "codex"
+      }
+     }
+    ]
+   },
+   "scopeMetrics": [
+    {
+     "scope": {
+      "name": "synthetic"
+     },
+     "metrics": [
+      {
+       "name": "patrol.card.duration_ms",
+       "unit": "ms",
+       "gauge": {
+        "dataPoints": [
+         {
+          "timeUnixNano": "1700000000000004001",
+          "asInt": "360000",
+          "attributes": [
+           {
+            "key": "tracepatrol.profile",
+            "value": {
+             "stringValue": "patrol.v1"
+            }
+           },
+           {
+            "key": "tracepatrol.visibility",
+            "value": {
+             "stringValue": "public"
+            }
+           },
+           {
+            "key": "tracepatrol.card_ref",
+            "value": {
+             "stringValue": "cr-0123456789abcdef0123456789abcdef"
+            }
+           },
+           {
+            "key": "tracepatrol.stage",
+            "value": {
+             "stringValue": "runtime"
+            }
+           }
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "name": "patrol.execution.count",
+       "unit": "1",
+       "sum": {
+        "aggregationTemporality": 2,
+        "isMonotonic": true,
+        "dataPoints": [
+         {
+          "timeUnixNano": "1700000000000004002",
+          "asInt": "3",
+          "attributes": [
+           {
+            "key": "tracepatrol.profile",
+            "value": {
+             "stringValue": "patrol.v1"
+            }
+           },
+           {
+            "key": "tracepatrol.visibility",
+            "value": {
+             "stringValue": "public"
+            }
+           },
+           {
+            "key": "tracepatrol.card_ref",
+            "value": {
+             "stringValue": "cr-0123456789abcdef0123456789abcdef"
+            }
+           },
+           {
+            "key": "tracepatrol.stage",
+            "value": {
+             "stringValue": "runtime"
+            }
+           }
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

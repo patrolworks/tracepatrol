@@ -72,6 +72,11 @@ pub const ATTRIBUTE_KEYS: &[&str] = &[
     "tracepatrol.step",
     "tracepatrol.run_id",
     "tracepatrol.token.type",
+    // R6.3.1 Patrol profile exclusive keys (admitted only on the closed `patrol.v1` path).
+    "tracepatrol.profile",
+    "tracepatrol.visibility",
+    "tracepatrol.card_ref",
+    "tracepatrol.stage",
 ];
 
 pub fn is_allowed_attribute_key(key: &str) -> bool {

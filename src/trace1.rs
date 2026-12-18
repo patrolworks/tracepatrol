@@ -754,6 +754,10 @@ fn normalize_attribute_value(
             let normalized = crate::correlation::normalize_json_attr_context(key, value)?;
             Some(crate::correlation::context_to_json(&normalized))
         }
+        crate::profile::KEY_PROFILE
+        | crate::profile::KEY_VISIBILITY
+        | crate::profile::KEY_CARD_REF
+        | crate::profile::KEY_STAGE => crate::profile::normalize_exclusive_attr(key, value),
         _ => {
             let text = value.as_str()?;
             (config.is_allowed_name(text) && is_safe_admitted_value(text))
@@ -907,6 +911,22 @@ pub fn normalize_value(
         }
     }
     config.require_pair(&project, &repository)?;
+    // R6.3.1: any Patrol-exclusive key switches the event to the closed `patrol.v1` profile;
+    // a violation is a typed profile rejection and never falls back to the generic path.
+    let profile_attr_count = if crate::profile::is_profile_event(&obj) {
+        crate::profile::check_raw(&obj, mode == IngestMode::FromExport, false)
+            .map_err(TraceError::Profile)?;
+        match obj.get("attributes") {
+            Some(Value::Object(attrs)) => Some(attrs.len()),
+            _ => {
+                return Err(TraceError::Profile(
+                    crate::profile::ProfileReason::ShapeInvalid,
+                ))
+            }
+        }
+    } else {
+        None
+    };
     let kind_text = obj
         .get("kind")
         .and_then(Value::as_str)
@@ -1182,6 +1202,9 @@ pub fn normalize_value(
         attributes,
         links,
     };
+    if let Some(raw_attr_count) = profile_attr_count {
+        crate::profile::check_normalized(&event, raw_attr_count).map_err(TraceError::Profile)?;
+    }
     // Validate canonicalization and hash can be produced before any persistence.
     let _ = event.canonical_ingress_json()?;
     Ok(event)
