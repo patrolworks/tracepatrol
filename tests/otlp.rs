@@ -8,7 +8,8 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use prost::Message;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -150,6 +151,83 @@ async fn send_raw(addr: std::net::SocketAddr, raw: Vec<u8>) -> Reply {
         headers,
         body,
     }
+}
+
+async fn read_reply(stream: &mut TcpStream) -> Reply {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        if header_end.is_none() {
+            if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = Some(pos);
+                let head = String::from_utf8_lossy(&data[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = header_end {
+            if data.len() >= pos + 4 + content_length {
+                let split = pos;
+                let head = String::from_utf8_lossy(&data[..split]).to_string();
+                let body = data[split + 4..split + 4 + content_length].to_vec();
+                let mut lines = head.lines();
+                let status = lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                return Reply {
+                    status,
+                    headers,
+                    body,
+                };
+            }
+        }
+        let read = stream.read(&mut buffer).await.unwrap();
+        if read == 0 {
+            panic!("connection closed before complete response");
+        }
+        data.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn make_keepalive_request(
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    media: Option<&str>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+        addr.port()
+    );
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(media) = media {
+        request.push_str(&format!("Content-Type: {media}\r\n"));
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2006,38 +2084,129 @@ async fn storage_conflict_rolls_back_whole_otlp_request_and_documents_behavior()
 }
 
 #[tokio::test]
-async fn idle_connections_are_bounded_evicted_and_receiver_survives() {
+async fn idle_connections_are_capped_new_connections_rejected_and_receiver_survives() {
     let mut limits = DEFAULT_LIMITS;
     limits.max_connections = 8;
     let running = Running::start(limits, None).await;
     let mut idle = Vec::new();
     for _ in 0..32 {
-        let stream = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(running.addr))
-            .await
-            .expect("connect timed out")
-            .expect("connect failed");
-        idle.push(stream);
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(running.addr)).await
+        {
+            idle.push(stream);
+        }
     }
-    // The oldest idle connection beyond the cap was evicted/closed in bounded fashion.
+    assert!(idle.len() >= 9, "expected flood connections to connect");
+    // New connections beyond the cap are closed/refused bounded (no task/resource explosion).
+    let late = idle.last_mut().unwrap();
     let mut buf = [0u8; 1];
-    let oldest = tokio::time::timeout(Duration::from_secs(1), idle[0].read(&mut buf))
+    let late_read = tokio::time::timeout(Duration::from_secs(1), late.read(&mut buf))
         .await
-        .expect("oldest idle connection was not closed bounded");
+        .expect("late connection beyond cap was not closed bounded");
     assert!(
-        matches!(oldest, Ok(0) | Err(_)),
-        "oldest idle read: {oldest:?}"
+        matches!(late_read, Ok(0) | Err(_)),
+        "late read: {late_read:?}"
     );
-    // Receiver stays alive and serves valid requests while idle connections remain open.
+    // A fresh health request while all 8 slots are occupied is bounded-refused, not hung.
     let health = format!(
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         running.addr.port()
     );
+    let probe_result = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut probe = TcpStream::connect(running.addr).await?;
+        let _ = probe.write_all(health.as_bytes()).await;
+        let mut buf = [0u8; 128];
+        let read = probe.read(&mut buf).await?;
+        Ok::<usize, std::io::Error>(read)
+    })
+    .await
+    .expect("bounded refusal probe timed out");
+    assert!(
+        probe_result.is_err() || probe_result.as_ref().is_ok_and(|read| *read < 12),
+        "new connection should be closed/refused, not served health 200"
+    );
+    // Closing the idle flood releases slots; receiver stays alive and serves valid traffic.
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(80)).await;
     let reply = send_raw(running.addr, health.into_bytes()).await;
     assert_eq!(reply.status, 200);
     let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
     let reply = post(&running, "/v1/logs", "application/json", &body, &[]).await;
     assert_eq!(reply.status, 200);
     assert_eq!(query_rows(&running.state).len(), 1);
+}
+
+#[tokio::test]
+async fn keepalive_authenticated_connection_survives_many_short_connections() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
+    let mut keepalive = TcpStream::connect(running.addr).await.unwrap();
+    let first = make_keepalive_request(
+        running.addr,
+        "/v1/logs",
+        Some(TOKEN),
+        Some("application/json"),
+        &body,
+    );
+    keepalive.write_all(&first).await.unwrap();
+    let first_reply = tokio::time::timeout(Duration::from_secs(2), read_reply(&mut keepalive))
+        .await
+        .expect("first keepalive response timed out");
+    assert_eq!(first_reply.status, 200);
+    // 70 short /healthz connections (> cap 64) must all succeed and must not evict keepalive.
+    for _ in 0..70 {
+        let raw = make_request(running.addr, "GET", "/healthz", None, None, None, &[], b"");
+        let reply = send_raw(running.addr, raw).await;
+        assert_eq!(reply.status, 200);
+    }
+    let second = make_keepalive_request(
+        running.addr,
+        "/v1/logs",
+        Some(TOKEN),
+        Some("application/json"),
+        &body,
+    );
+    keepalive
+        .write_all(&second)
+        .await
+        .expect("keepalive connection was evicted/closed by short-connection flood");
+    let second_reply = tokio::time::timeout(Duration::from_secs(2), read_reply(&mut keepalive))
+        .await
+        .expect("second keepalive response timed out");
+    assert_eq!(second_reply.status, 200);
+    assert_eq!(query_rows(&running.state).len(), 2);
+}
+
+#[tokio::test]
+async fn idle_connection_flood_does_not_abort_inflight_authenticated_request() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
+    let mut legit = TcpStream::connect(running.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        running.addr.port(),
+        body.len()
+    );
+    legit.write_all(head.as_bytes()).await.unwrap();
+    legit.write_all(&body[..1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut flood = Vec::new();
+    for _ in 0..70 {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(running.addr)).await
+        {
+            flood.push(stream);
+        }
+    }
+    assert!(!flood.is_empty());
+    legit.write_all(&body[1..]).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut legit))
+        .await
+        .expect("in-flight authenticated request was aborted by idle flood");
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 1);
+    drop(flood);
 }
 
 #[tokio::test]
@@ -2074,4 +2243,98 @@ async fn header_timeout_closes_slow_header_connection_and_keeps_serving() {
         send_raw(running.addr, health.into_bytes()).await.status,
         200
     );
+}
+
+struct ChildServer {
+    child: Option<Child>,
+}
+
+impl ChildServer {
+    fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .map(|child| child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[tokio::test]
+async fn accept_emfile_with_low_rlimit_survives_and_recovers() {
+    let dir = TestDir::new("emfile-child");
+    let state = dir.state_dir();
+    create_state_dir(&state);
+    write_0600(&state.join("auth.token"), TOKEN.as_bytes());
+    let binary = env!("CARGO_BIN_EXE_tracepatrol");
+    let script = format!(
+        "ulimit -n 32; exec '{}' serve --state-dir '{}' --bind 127.0.0.1 --port 0 --allow-pair patrolworks:tracepatrol --max-connections 64",
+        binary,
+        state.display()
+    );
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut guard = ChildServer { child: Some(child) };
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let mut reader = BufReader::new(stdout);
+        let _ = reader.read_line(&mut line);
+        let _ = line_tx.send(line);
+    });
+    let line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server did not print listening line");
+    let parsed: Value = serde_json::from_str(line.trim()).expect("listening json");
+    let addr: std::net::SocketAddr = parsed["listening"].as_str().unwrap().parse().unwrap();
+    let port = addr.port();
+
+    // Exhaust the low fd limit with idle connections: accept() must hit EMFILE and the child
+    // must stay alive in its backoff loop (no process exit, no panic).
+    let mut flood = Vec::new();
+    for _ in 0..90 {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr)).await
+        {
+            flood.push(stream);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(guard.alive(), "server exited on accept EMFILE");
+
+    // Release the fd pressure; the receiver must recover and serve health.
+    drop(flood);
+    let raw =
+        format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let mut recovered = false;
+    for _ in 0..20 {
+        if let Ok(reply) = tokio::time::timeout(
+            Duration::from_millis(500),
+            send_raw(addr, raw.clone().into_bytes()),
+        )
+        .await
+        {
+            if reply.status == 200 {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(recovered, "server did not recover after EMFILE flood");
+    assert!(guard.alive(), "server exited after EMFILE recovery");
 }

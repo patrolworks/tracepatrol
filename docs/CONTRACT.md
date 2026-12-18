@@ -160,7 +160,7 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   this is intentional batch-invalid semantics. 200 only after writer commit; deadline expiry
   before commit rolls back + 503 `Retry-After`; after commit always 200/partial (never zero-effect
   4xx/503). Writer calls run via `spawn_blocking`; graceful SIGTERM drain is not implemented in
-  this slice (WAL recovery on process restart).
+  this slice (tracked for R6.2/backlog; SQLite WAL recovery on process restart).
 - **Values/hash:** `asInt` exact i64; `asDouble` finite f64 parsed with serde_json
   `float_roundtrip` (JSON and protobuf identical last-digit round-trip) and canonicalized by the
   same shortest round-trip decimal (`0.1`, `1`, `0`, `9007199254740992`, `1e21`, `1e-7`; exponent < -6 or >=21),
@@ -171,8 +171,7 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   404/405/413/415/429/431/503 mappings; numeric short `Retry-After` on 429/503. No token/body/
   paths/input values in errors or logs.
 - **Limits (hard max, lowered only):** headers 16 KiB (431), wire 4 MiB (413), expanded 16 MiB
-  (413), 8 active + 32 queued + 64 bounded connections pre-auth (429/503; excess/oldest idle
-  connections evicted/closed, accept errors back off and never terminate the receiver), header and
+  (413), 8 active + 32 queued + 64 bounded connections pre-auth (429/503; completed connection handles cleaned from all positions; new connections above the cap are closed/refused without evicting active or keep-alive connections; header timeout closes idle, accept errors back off and never terminate the receiver), header and
   body read timeout bounded by the deadline, global byte budget 32 MiB reserved before
   read/inflate/decode (503), deadline 10 s (503 before commit; slow authenticated body closes
   bounded and releases permit/budget), records/request 2048, attrs/record 128, string 4 KiB,

@@ -1001,16 +1001,12 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<(), Tr
                 continue;
             }
         };
-        while connections
-            .front()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            connections.pop_front();
-        }
+        connections.retain(|handle| !handle.is_finished());
         if connections.len() >= max_connections {
-            if let Some(oldest) = connections.pop_front() {
-                oldest.abort();
-            }
+            // Reject the new connection immediately without spawning a task or evicting any
+            // existing (possibly keep-alive or in-flight) connection.
+            drop(stream);
+            continue;
         }
         let inner = Arc::clone(&inner);
         let handle = tokio::spawn(async move {
