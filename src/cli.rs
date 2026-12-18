@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -34,6 +35,10 @@ USAGE:
   tracepatrol cursor --state-dir DIR [--store-id ID] [--seq SEQ]
   tracepatrol doctor --state-dir DIR
   tracepatrol token --state-dir DIR [--rotate]
+  tracepatrol emit --state-dir DIR --project P --repository R [--allow-pair P:R]... \\
+      [--url http://127.0.0.1:4318/v1/trace] [--timeout-ms N] [--retries N] \\
+      [--harness H] [--actor A] [--outcome O] [--run-id 32hex] [--card N] [--issue N] \\
+      [--pr N] [--step S] [--token-type T] [FILE|-]
   tracepatrol serve --state-dir DIR [--bind 127.0.0.1|::1] [--port 4318] \\
       [--allow-pair P:R]... [--allow-session ID]... [--allow-terminal ID]... \\
       [--allow-name NAME]... [--default-project P --default-repository R] \\
@@ -47,6 +52,10 @@ Defaults: --state-dir $HOME/.local/share/tracepatrol; query/tail/export limit 20
 tail is a one-shot query (no follow); pass --cursor SEQ to resume after the last consumed seq.
 Prune is global and prefix-only by seq; filters apply only to query/tail/export. Multiple prune
 criteria intersect: prune deletes no more than the smallest cutoff of any criterion supplied.
+emit skips missing/unreadable local state/token/allowlist or disallowed pair with sanitized typed
+error on stderr and exit code 0; only usage/flag errors (unknown/missing/invalid flags) exit non-zero.
+emit preserves a valid caller hex/UUID id or generates a CSPRNG 32-hex id before attempt 1; retries
+use bounded per-attempt deadline/backoff. Pilot must pass explicit non-4318 --port/--url.
 ";
 
 pub fn run(args: Vec<String>) -> Result<(), TraceError> {
@@ -73,6 +82,7 @@ pub fn run(args: Vec<String>) -> Result<(), TraceError> {
         "doctor" => cmd_doctor(rest),
         "token" => cmd_token(rest),
         "serve" => cmd_serve(rest),
+        "emit" => cmd_emit(rest),
         _ => Err(TraceError::Usage("unknown command")),
     }
 }
@@ -629,6 +639,145 @@ fn parse_limit_usize(value: String, field: &'static str) -> Result<usize, TraceE
         .ok()
         .filter(|parsed| *parsed > 0)
         .ok_or(TraceError::InvalidConfig(field))
+}
+
+fn emit_skip(error: TraceError) -> Result<(), TraceError> {
+    let value = json!({
+        "error": {
+            "code": error.code(),
+            "message": error.message(),
+        }
+    });
+    if let Ok(text) = canonical_json(&value) {
+        let _ = writeln!(io::stderr(), "{text}");
+    }
+    Ok(())
+}
+
+fn cmd_emit(args: Vec<String>) -> Result<(), TraceError> {
+    let mut state_dir: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut repository: Option<String> = None;
+    let mut allow_flags = CliAllowFlags::default();
+    let mut url = "http://127.0.0.1:4318/v1/trace".to_string();
+    let mut timeout_ms: u64 = 300;
+    let mut retries: usize = 2;
+    let mut context = crate::emit::EmitContext::default();
+    let mut input_path: Option<String> = None;
+    let mut parser = OptionParser::new(args);
+    while let Some(arg) = parser.next()? {
+        match arg.as_str() {
+            "--state-dir" => state_dir = Some(parser.value("--state-dir")?),
+            "--project" => project = Some(parser.value("--project")?),
+            "--repository" => repository = Some(parser.value("--repository")?),
+            "--allow-pair" => allow_flags.pairs.push(parser.value("--allow-pair")?),
+            "--allow-session" => allow_flags.sessions.push(parser.value("--allow-session")?),
+            "--allow-terminal" => allow_flags
+                .terminals
+                .push(parser.value("--allow-terminal")?),
+            "--allow-name" => allow_flags.names.push(parser.value("--allow-name")?),
+            "--url" => url = parser.value("--url")?,
+            "--timeout-ms" => {
+                timeout_ms = parser
+                    .value("--timeout-ms")?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0 && *value <= 60_000)
+                    .ok_or(TraceError::InvalidConfig("invalid timeout_ms"))?
+            }
+            "--retries" => {
+                retries = parser
+                    .value("--retries")?
+                    .parse::<usize>()
+                    .map_err(|_| TraceError::InvalidConfig("invalid retries"))?
+            }
+            "--harness" => context.harness = Some(parser.value("--harness")?),
+            "--actor" => context.actor = Some(parser.value("--actor")?),
+            "--outcome" => context.outcome = Some(parser.value("--outcome")?),
+            "--run-id" => context.run_id = Some(parser.value("--run-id")?),
+            "--card" => context.card = Some(parser.value("--card")?),
+            "--issue" => context.issue = Some(parser.value("--issue")?),
+            "--pr" => context.pr = Some(parser.value("--pr")?),
+            "--step" => context.step = Some(parser.value("--step")?),
+            "--token-type" => context.token_type = Some(parser.value("--token-type")?),
+            other if other.starts_with('-') && other != "-" => {
+                return Err(TraceError::Usage("unknown option"))
+            }
+            other => {
+                if input_path.is_some() {
+                    return Err(TraceError::Usage("too many input files"));
+                }
+                input_path = Some(other.to_string());
+            }
+        }
+    }
+    let project = project.ok_or(TraceError::Usage("--project is required"))?;
+    let repository = repository.ok_or(TraceError::Usage("--repository is required"))?;
+    crate::config::validate_slug(&project)
+        .map_err(|_| TraceError::Usage("invalid project slug"))?;
+    crate::config::validate_slug(&repository)
+        .map_err(|_| TraceError::Usage("invalid repository slug"))?;
+    // Flag syntax/usage errors above may return non-zero; local state/token/allowlist
+    // unavailability below is a telemetry skip and must keep exit code 0.
+    let (host, port) = crate::emit::parse_endpoint(&url)
+        .map_err(|_| TraceError::Usage("invalid emit endpoint"))?;
+    let state_dir = parse_state_dir(state_dir);
+    let allow = match AllowConfig::load(&state_dir, &allow_flags, false) {
+        Ok(allow) => allow,
+        Err(error) => return emit_skip(error),
+    };
+    if let Err(error) = allow.require_pair(&project, &repository) {
+        return emit_skip(error);
+    }
+    if context.run_id.is_none() {
+        if let Ok(public_run_id) = std::env::var("TRACEPATROL_RUN_ID") {
+            context.run_id = Some(public_run_id);
+        }
+    }
+    // Token only from the 0600 state-dir file; never argv/env/stdout/log.
+    let token = match crate::otlp::load_token(&state_dir) {
+        Ok(token) => token,
+        Err(error) => return emit_skip(error),
+    };
+    let input = match read_input(input_path.as_deref(), &state_dir) {
+        Ok(input) => input,
+        Err(error) => return emit_skip(error),
+    };
+    let text = match std::str::from_utf8(&input) {
+        Ok(text) => text,
+        Err(_) => return emit_skip(TraceError::InvalidJson),
+    };
+    let raw_events = match crate::emit::parse_input_events(text) {
+        Ok(events) => events,
+        Err(error) => return emit_skip(error),
+    };
+    if raw_events.is_empty() {
+        return Ok(());
+    }
+    let mut prepared = Vec::with_capacity(raw_events.len());
+    for event in raw_events {
+        match crate::emit::prepare_event(event, &project, &repository, &context) {
+            Ok(event) => prepared.push(event),
+            Err(error) => return emit_skip(error),
+        }
+    }
+    let body = match crate::emit::encode_batch(&prepared) {
+        Ok(body) => body,
+        Err(error) => return emit_skip(error),
+    };
+    let outcome = crate::emit::post_with_retries(
+        &host,
+        port,
+        token.as_slice(),
+        &body,
+        Duration::from_millis(timeout_ms),
+        retries,
+    );
+    if let Some(response) = outcome.body {
+        println!("{response}");
+    }
+    // Delivery failures/timeouts/retries/skip never alter the caller flow exit code.
+    Ok(())
 }
 
 fn cmd_serve(args: Vec<String>) -> Result<(), TraceError> {

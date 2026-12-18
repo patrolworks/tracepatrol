@@ -234,3 +234,38 @@ commit `ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0` (Apache-2.0; `LICENSE`, `NOTIC
 `protoc`, network or `prost-build`; `scripts/gen-otlp.sh` pins protoc 36.0 and the separate
 gen-only `prost-build =0.14.6` project for reproducible regeneration. CI checks the manifest,
 license notices and dependency policy.
+
+
+## R6.2.1 flow correlation, `/v1/trace` and `tracepatrol emit`
+
+- Trace/1 attributes now include typed correlation fields `tracepatrol.card`, `tracepatrol.issue`,
+  `tracepatrol.pr` (positive JSON ints), `tracepatrol.step` (closed workflow enum),
+  `tracepatrol.run_id` (32 lowercase hex public CSPRNG id per session; never raw session id;
+  absent is not inferred) and `tracepatrol.token.type` (`input|output|cache_read|cache_creation|
+  unknown`). Invalid values are dropped without failing the event or echoing input; unknown attrs
+  drop; metric_name outside `allowed_names` still rejects the point permanently. OTLP context
+  precedence is record attr > resource attr > header; conflicting valid values return 400 zero
+  request, invalid sources drop with no fallback. Native Claude minimum mapping: `model ->
+  gen_ai.request.model`, `type -> tracepatrol.token.type` (`cacheRead -> cache_read`,
+  `cacheCreation -> cache_creation`, unknown native drops); `claude_code.*` metric names require
+  exact `allowed_names`; cumulative/retry points are not summed as usage.
+- `POST /v1/trace` (same loopback server, auth, limits and writer lock as `/v1/{logs,traces,metrics}`)
+  accepts `application/x-ndjson` trace/1 ingress events (identity/gzip bounded as R6.1.2), rejects
+  writer fields/export envelope, and returns ALWAYS JSON: 200 after atomic commit with
+  `{accepted,duplicates}` (accepted = new rows or span status merges; duplicates = idempotent
+  replays; sum = lines), empty valid body zeros; any invalid/conflicting line -> 400 zero for the
+  whole batch; response-size checked before commit; never 4xx/503 after commit.
+- `tracepatrol emit --state-dir DIR --project P --repository R --allow-pair P:R --url URL`
+  reads `auth.token` 0600 directly in-process (never argv/env/log/stdout), accepts event/JSONL via
+  stdin or file, preserves a valid caller hex/UUID event `id` and generates CSPRNG 16B/32hex only
+  when absent/invalid before attempt 1; preserves same id/body across bounded retries with
+  ~100ms x attempt backoff (Retry-After capped 1s) and total per-attempt deadline (`--timeout-ms`,
+  `--retries`). Timeout/error/skip never changes caller exit code (exits 0). Missing/unreadable
+  state dir/auth.token/allowed_pairs or pair outside config is a skip with sanitized typed error
+  JSON on stderr and exit 0; only usage/flag errors return non-zero. Correlate via
+  `--harness/--actor/--outcome/--card/--issue/--pr/--step/--token-type` and public `run_id` via
+  `--run-id` or public `TRACEPATROL_RUN_ID`. Pilot must use explicit non-4318 `--port`/`--url`.
+  Native OTLP card/pr correlation is limited to session-start resource attrs; mid-session changes
+  use `run_id` plus emitted flow events. Allowlist widening changes hash only for events with new
+  keys (none existed in real old stores; schema/hash/export for old events unchanged). R6.2.2
+  adapters/wrappers and R6.2.3 pilot are separate cards.

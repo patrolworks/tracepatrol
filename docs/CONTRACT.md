@@ -182,3 +182,73 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
 - **Vendored proto:** OpenTelemetry proto v1.12.0 commit
   `ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0`; generated Rust versioned, manifest SHA-256,
   Apache-2.0 LICENSE/NOTICE, no build-time protoc/network/prost-build, no bundled Collector/SDK.
+
+
+## R6.2.1 typed correlation extension, POST /v1/trace and emit
+
+- **Typed correlation attributes (trace/1 attributes allowlist extension, backward compatible
+  schema/hash/export):** `tracepatrol.card`, `tracepatrol.issue`, `tracepatrol.pr` are JSON
+  positive integers `1..=i64::MAX` (strings/floats/zero/negative/out-of-range are dropped);
+  `tracepatrol.step` closed enum `dispatch|card|pr|review|ci|build|test|merge|teardown|watchdog|other`;
+  `tracepatrol.run_id` is exactly 32 lowercase hex chars (public CSPRNG 16 bytes per session,
+  never raw `session_id`; absent is not inferred); `tracepatrol.token.type` is
+  `input|output|cache_read|cache_creation|unknown` (local extension; official semconv only
+  input/output; `unknown` only explicit). Invalid/out-of-domain values drop the field while the
+  event is accepted, with no fallback/echo; attrs outside allowlist drop; `metric_name` outside
+  `allowed_names` remains a permanent point rejection (never empty success); terminal/session_id
+  remain omitted without allowlist. Native Claude minimal mapping: `model -> gen_ai.request.model`
+  and `type -> tracepatrol.token.type` (`input`/`output`/`cacheRead -> cache_read`/`cacheCreation ->
+  cache_creation`; unknown native token type drops); `claude_code.*` metric names are exact
+  `allowed_names` entries; cumulative/retry points are stored as separate points and never summed
+  as usage; Codex/Grok maps are deferred to R6.2.2.
+- **OTLP context resolution:** resource attrs `tracepatrol.harness` (enum, unknown non-empty ->
+  `other`), `tracepatrol.actor` (enum), `tracepatrol.run_id`; record attrs for correlation
+  (`tracepatrol.harness/actor/run_id/card/issue/pr/step/token.type`); optional headers
+  `X-Tracepatrol-Harness`, `X-Tracepatrol-Actor`, `X-Tracepatrol-Run-Id` (and optional
+  `X-Tracepatrol-Card/Issue/Pr/Step/Token-Type`). Precedence context sources record > resource >
+  header (no default); present valid sources with differing values -> 400 zero whole request;
+  present invalid source drops the field with no fallback/echo; valid sources must agree.
+  Resource/record pair project/repository stays atomic resource > header > default (R6.1.2).
+  Two concurrent sessions with different `run_id` on the same repo/card persist separate run_ids
+  without false join. Native OTLP card/pr correlation is only possible via start resource attrs
+  (harness limitation; mid-session change uses `run_id` + emitted flow events).
+- **`POST /v1/trace`:** served on the same loopback server/writer lock; `Content-Type:
+  application/x-ndjson`, `Content-Encoding: identity|gzip` exactly R6.1.2 (single-member bounded,
+  CRC, wire 4 MiB / expanded 16 MiB, others 415); Bearer auth (auth.token 0600), Host/Origin 403,
+  Forwarded ignored, pre-auth queue/budget/header/deadline limits shared with R6.1.2. Lines are
+  trace/1 ingress events (no writer fields seq/observed_at/store_id/store/export envelope);
+  same redaction/allowlist/allowed_pairs/registry/idempotency/hash/atomic commit pipeline; raw
+  body never persisted/logged/echoed. With `id`: replay identical = duplicate, divergent canonical
+  same id = typed conflict; without `id`: at-least-once (writer never invents ids; `seq` is not
+  idempotency). Context optional events attrs > header with conflict 400 zero and invalid drop
+  no fallback; project/repository required per event + allowed_pairs (no project/repo header or
+  default on this endpoint). Responses are ALWAYS `application/json` (including sanitized Status
+  JSON errors): 200 only after commit with `{accepted,duplicates}` where `accepted` = new persisted
+  rows OR status merges (`accepted != new rows`; one row may count again as accepted on a later
+  merge request) and `duplicates` = idempotent replays with no effect; `accepted + duplicates =
+  lines`. Empty valid body -> 200 `{accepted:0,duplicates:0}`. Any invalid/parse/schema/type/
+  conflict/pair/redaction line -> 400 zero for the entire batch (no partial_success on this
+  endpoint); 413/415/429/503 before effect as R6.1.2; never 4xx/503 after commit; response-size
+  checked before commit; deadline rollback before commit atomic.
+- **`tracepatrol emit`:** standalone flow emitter reading `auth.token` 0600 directly in process
+  via Zeroizing (never argv/inherited env/log/Debug/stdout), sending to loopback `POST /v1/trace`
+  (`--url`, default `http://127.0.0.1:4318/v1/trace`, literal loopback only). Accepts a JSON
+  event or JSONL via stdin/file; requires `--project`/`--repository` and `--allow-pair`/config;
+  generates a fresh CSPRNG 16-byte/32-hex `id` per event BEFORE the first attempt when the caller
+  id is absent/invalid and preserves a valid caller id (1..=128 hex or canonical UUID); preserves
+  the exact body/id across bounded retries (`--timeout-ms` total deadline per attempt, `--retries`,
+  capped attempts; ~100ms x attempt backoff with numeric Retry-After capped at 1s); no automatic
+  retry without id; lost ack retry yields `duplicates:1`. Accepts
+  harness/actor/outcome and correlation attrs (`--card/--issue/--pr/--step/--token-type`), public
+  `run_id` via `--run-id` or `TRACEPATROL_RUN_ID` (never raw session id). Delivery timeout/error/
+  skip never blocks long or changes the caller flow exit code (emit exits 0). Local unavailability
+  (missing/removed/unreadable state dir, auth.token or allowed_pairs, or pair not allowed) is a
+  skip with sanitized typed error JSON on stderr (no value/secret echo) and exit 0; only
+  usage/flag errors (unknown/missing/invalid flags or endpoint) return non-zero. Token/secrets
+  never appear in argv/env/log/Debug/stdout/echo. Defaults keep local port 4318; the R6.2.3 pilot
+  MUST pass explicit non-4318 `--port` on serve and `--url` on emit.
+- **Allowlist-widening compatibility:** events containing the new typed correlation keys get a
+  new canonical hash on R6.2.1 (they were dropped under R6.1); an old-main stored event carrying
+  `tracepatrol.card` etc. (if one ever existed) would replay as a conflict under R6.2.1. No such
+  events existed in real operation because the keys were not persisted; schema version/checksum
+  is unchanged and events without new keys replay/export with identical hash.

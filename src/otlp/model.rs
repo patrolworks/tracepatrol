@@ -1,10 +1,16 @@
 //! Wire-independent OTLP model shared by JSON and protobuf decoders, plus normalization into
 //! the existing trace/1 pipeline (redaction, canonical hash and store are reused unchanged).
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Number, Value};
 
 use crate::canonical::canonical_f64_decimal;
 use crate::config::AllowConfig;
+use crate::correlation::{
+    is_context_key, map_claude_token_type, map_harness, resolve_layers, valid_actor, valid_run_id,
+    valid_step, valid_token_type, ContextValue,
+};
 use crate::error::TraceError;
 use crate::trace1::{normalize_value, Event, IngestMode};
 
@@ -328,19 +334,148 @@ pub fn validate_request_limits(
     Ok(())
 }
 
+pub type ContextLayer = BTreeMap<String, Option<ContextValue>>;
+
+fn otlp_attr_context(key: &str, value: &AttrValue) -> Option<ContextValue> {
+    match key {
+        "tracepatrol.card" | "tracepatrol.issue" | "tracepatrol.pr" => {
+            let AttrValue::Int(number) = value else {
+                return None;
+            };
+            (*number >= 1).then_some(ContextValue::Number(*number as u64))
+        }
+        "tracepatrol.step" => match value {
+            AttrValue::Str(text) if valid_step(text) => Some(ContextValue::Text(text.clone())),
+            _ => None,
+        },
+        "tracepatrol.run_id" => match value {
+            AttrValue::Str(text) if valid_run_id(text) => Some(ContextValue::Text(text.clone())),
+            _ => None,
+        },
+        "tracepatrol.token.type" => match value {
+            AttrValue::Str(text) if valid_token_type(text) => {
+                Some(ContextValue::Text(text.clone()))
+            }
+            _ => None,
+        },
+        "tracepatrol.harness" => match value {
+            AttrValue::Str(text) => {
+                map_harness(text).map(|mapped| ContextValue::Text(mapped.to_string()))
+            }
+            _ => None,
+        },
+        "tracepatrol.actor" => match value {
+            AttrValue::Str(text) if valid_actor(text) => Some(ContextValue::Text(text.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn otlp_context_from_attrs(attrs: &[Attr]) -> ContextLayer {
+    let mut layer = ContextLayer::new();
+    for attr in attrs {
+        if is_context_key(&attr.key) {
+            layer.insert(attr.key.clone(), otlp_attr_context(&attr.key, &attr.value));
+        }
+    }
+    layer
+}
+
+/// Minimal Claude native mapping on record/point attributes: model -> gen_ai.request.model,
+/// type -> tracepatrol.token.type for known token types; unknown native token types drop.
+fn canonicalize_native_attrs(attrs: &[Attr]) -> Vec<Attr> {
+    let has_model = attrs.iter().any(|attr| attr.key == "gen_ai.request.model");
+    let has_token_type = attrs
+        .iter()
+        .any(|attr| attr.key == "tracepatrol.token.type");
+    let mut out = attrs.to_vec();
+    for attr in attrs {
+        if attr.key == "model" && !has_model {
+            if let AttrValue::Str(text) = &attr.value {
+                out.push(Attr {
+                    key: "gen_ai.request.model".to_string(),
+                    value: AttrValue::Str(text.clone()),
+                });
+            }
+        } else if attr.key == "type" && !has_token_type {
+            if let AttrValue::Str(text) = &attr.value {
+                if let Some(mapped) = map_claude_token_type(text) {
+                    out.push(Attr {
+                        key: "tracepatrol.token.type".to_string(),
+                        value: AttrValue::Str(mapped.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_resource_context(
+    resource: &ContextLayer,
+    header: &ContextLayer,
+) -> Result<(), NormalizeError> {
+    resolve_layers(&[resource, header])
+        .map(|_| ())
+        .map_err(|_| NormalizeError)
+}
+
+fn prepare_record_context(
+    attrs: &[Attr],
+    resource: &ContextLayer,
+    header: &ContextLayer,
+) -> Result<(Vec<Attr>, BTreeMap<String, ContextValue>), NormalizeError> {
+    let canonical = canonicalize_native_attrs(attrs);
+    let record = otlp_context_from_attrs(&canonical);
+    let resolved = resolve_layers(&[&record, resource, header]).map_err(|_| NormalizeError)?;
+    let mut cleaned = Vec::with_capacity(canonical.len());
+    for attr in canonical {
+        if !is_context_key(&attr.key) {
+            cleaned.push(attr);
+        }
+    }
+    for (key, value) in &resolved {
+        if key == "tracepatrol.harness" || key == "tracepatrol.actor" {
+            continue;
+        }
+        let attr_value = match value {
+            ContextValue::Number(number) => AttrValue::Int(*number as i64),
+            ContextValue::Text(text) => AttrValue::Str(text.clone()),
+        };
+        cleaned.push(Attr {
+            key: key.clone(),
+            value: attr_value,
+        });
+    }
+    Ok((cleaned, resolved))
+}
+
+fn apply_context_fields(map: &mut Map<String, Value>, context: &BTreeMap<String, ContextValue>) {
+    if let Some(ContextValue::Text(harness)) = context.get("tracepatrol.harness") {
+        map.insert("harness".to_string(), Value::String(harness.clone()));
+    }
+    if let Some(ContextValue::Text(actor)) = context.get("tracepatrol.actor") {
+        map.insert("actor".to_string(), Value::String(actor.clone()));
+    }
+}
+
 pub fn normalize_request(
     request: SignalRequest,
     config: &AllowConfig,
     header_pair: Option<&(String, String)>,
     default_pair: Option<&(String, String)>,
+    header_context: &ContextLayer,
 ) -> Result<NormalizedBatch, NormalizeError> {
     match request {
-        SignalRequest::Logs(logs) => normalize_logs(logs, config, header_pair, default_pair),
+        SignalRequest::Logs(logs) => {
+            normalize_logs(logs, config, header_pair, default_pair, header_context)
+        }
         SignalRequest::Traces(traces) => {
-            normalize_traces(traces, config, header_pair, default_pair)
+            normalize_traces(traces, config, header_pair, default_pair, header_context)
         }
         SignalRequest::Metrics(metrics) => {
-            normalize_metrics(metrics, config, header_pair, default_pair)
+            normalize_metrics(metrics, config, header_pair, default_pair, header_context)
         }
     }
 }
@@ -473,6 +608,7 @@ fn normalize_logs(
     config: &AllowConfig,
     header_pair: Option<&(String, String)>,
     default_pair: Option<&(String, String)>,
+    header_context: &ContextLayer,
 ) -> Result<NormalizedBatch, NormalizeError> {
     let mut resolved = Vec::new();
     for resource in &request.resources {
@@ -487,6 +623,12 @@ fn normalize_logs(
     let mut rejected = 0u64;
     let mut had_records = false;
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        let resource_context = resource
+            .resource
+            .as_ref()
+            .map(|res| otlp_context_from_attrs(&res.attributes))
+            .unwrap_or_default();
+        validate_resource_context(&resource_context, header_context)?;
         for scope in &resource.scopes {
             for record in &scope.records {
                 had_records = true;
@@ -535,10 +677,10 @@ fn normalize_logs(
                     }
                     _ => {}
                 }
-                map.insert(
-                    "attributes".to_string(),
-                    attributes_json(&record.attributes),
-                );
+                let (attrs, context) =
+                    prepare_record_context(&record.attributes, &resource_context, header_context)?;
+                map.insert("attributes".to_string(), attributes_json(&attrs));
+                apply_context_fields(&mut map, &context);
                 push_service(&mut map, &service);
                 match normalize_one(
                     Value::Object(map),
@@ -588,6 +730,7 @@ fn normalize_traces(
     config: &AllowConfig,
     header_pair: Option<&(String, String)>,
     default_pair: Option<&(String, String)>,
+    header_context: &ContextLayer,
 ) -> Result<NormalizedBatch, NormalizeError> {
     let mut resolved = Vec::new();
     for resource in &request.resources {
@@ -602,6 +745,12 @@ fn normalize_traces(
     let mut rejected = 0u64;
     let mut had_records = false;
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        let resource_context = resource
+            .resource
+            .as_ref()
+            .map(|res| otlp_context_from_attrs(&res.attributes))
+            .unwrap_or_default();
+        validate_resource_context(&resource_context, header_context)?;
         for scope in &resource.scopes {
             for span in &scope.spans {
                 had_records = true;
@@ -689,7 +838,10 @@ fn normalize_traces(
                 if !links.is_empty() {
                     map.insert("links".to_string(), Value::Array(links));
                 }
-                map.insert("attributes".to_string(), attributes_json(&span.attributes));
+                let (attrs, context) =
+                    prepare_record_context(&span.attributes, &resource_context, header_context)?;
+                map.insert("attributes".to_string(), attributes_json(&attrs));
+                apply_context_fields(&mut map, &context);
                 push_service(&mut map, &service);
                 match normalize_one(
                     Value::Object(map),
@@ -720,12 +872,15 @@ fn normalize_metric_point(
     temporality: Option<&str>,
     is_monotonic: Option<bool>,
     config: &AllowConfig,
-) -> Result<Event, PermanentReject> {
+    resource_context: &ContextLayer,
+    header_context: &ContextLayer,
+) -> Result<Option<Event>, NormalizeError> {
     let value = match &point.value {
         PointValue::Int(number) => number.to_string(),
-        PointValue::Double(number) => {
-            canonical_f64_decimal(*number).map_err(|_| PermanentReject::Record)?
-        }
+        PointValue::Double(number) => match canonical_f64_decimal(*number) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        },
     };
     let mut map = base_map(project, repository, "metric", point.time_unix_nano);
     map.insert(
@@ -759,13 +914,17 @@ fn normalize_metric_point(
         Value::Number(Number::from(point.flags)),
     );
     map.insert("value".to_string(), Value::String(value));
-    map.insert("attributes".to_string(), attributes_json(&point.attributes));
+    let (attrs, context) =
+        prepare_record_context(&point.attributes, resource_context, header_context)?;
+    map.insert("attributes".to_string(), attributes_json(&attrs));
+    apply_context_fields(&mut map, &context);
     push_service(&mut map, service);
-    normalize_one(
+    Ok(normalize_one(
         Value::Object(map),
         config,
         &(project.to_string(), repository.to_string()),
     )
+    .ok())
 }
 
 fn normalize_metrics(
@@ -773,6 +932,7 @@ fn normalize_metrics(
     config: &AllowConfig,
     header_pair: Option<&(String, String)>,
     default_pair: Option<&(String, String)>,
+    header_context: &ContextLayer,
 ) -> Result<NormalizedBatch, NormalizeError> {
     let mut resolved = Vec::new();
     for resource in &request.resources {
@@ -787,6 +947,12 @@ fn normalize_metrics(
     let mut rejected = 0u64;
     let mut had_records = false;
     for (resource, (project, repository, service)) in request.resources.iter().zip(resolved) {
+        let resource_context = resource
+            .resource
+            .as_ref()
+            .map(|res| otlp_context_from_attrs(&res.attributes))
+            .unwrap_or_default();
+        validate_resource_context(&resource_context, header_context)?;
         for scope in &resource.scopes {
             for metric in &scope.metrics {
                 match &metric.data {
@@ -816,9 +982,11 @@ fn normalize_metrics(
                                 None,
                                 None,
                                 config,
-                            ) {
-                                Ok(event) => events.push(event),
-                                Err(_) => rejected += 1,
+                                &resource_context,
+                                header_context,
+                            )? {
+                                Some(event) => events.push(event),
+                                None => rejected += 1,
                             }
                         }
                     }
@@ -855,9 +1023,11 @@ fn normalize_metrics(
                                 temporality_text,
                                 Some(*is_monotonic),
                                 config,
-                            ) {
-                                Ok(event) => events.push(event),
-                                Err(_) => rejected += 1,
+                                &resource_context,
+                                header_context,
+                            )? {
+                                Some(event) => events.push(event),
+                                None => rejected += 1,
                             }
                         }
                     }

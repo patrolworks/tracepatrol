@@ -98,3 +98,41 @@ Create mode-0600 files inside the state directory:
   `OTEL_RESOURCE_ATTRIBUTES=tracepatrol.project=...,tracepatrol.repository=...` and
   `OTEL_EXPORTER_OTLP_HEADERS=X-Tracepatrol-Project=...,X-Tracepatrol-Repository=...`; real
   emitter configuration/validation is R6.2 after PM `ok`.
+
+
+## R6.2.1 correlation, /v1/trace and emit
+
+- Typed correlation keys accepted in trace/1 event attributes and OTLP resource/record/header
+  context: `tracepatrol.card/issue/pr` positive JSON ints, `tracepatrol.step` enum,
+  `tracepatrol.run_id` 32 lowercase hex public CSPRNG value (never raw session_id; absent not
+  inferred), `tracepatrol.token.type` enum input|output|cache_read|cache_creation|unknown.
+  Invalid/out-of-range/unknown values drop the field without failing the event or echoing the
+  value; conflicting valid sources across record/resource/header return 400 zero effect.
+- `POST /v1/trace` shares auth/Host/Origin/queue/budget/deadline/gzip and atomic writer with the
+  OTLP receiver. Requires `Content-Type: application/x-ndjson`; responds ALWAYS JSON. Success
+  `{"accepted":N,"duplicates":M}` means accepted = new rows or status merges, duplicates =
+  idempotent replay; `accepted + duplicates = lines`. Any bad line rejects the whole batch 400
+  zero (no partial success). Empty valid body returns zeros. Use stable `id` for idempotency;
+  events without `id` are at-least-once. Response size is checked before commit; never a
+  4xx/503 after commit.
+- `tracepatrol emit --state-dir DIR --project P --repository R --allow-pair P:R --url URL ...`
+  reads `auth.token` directly from the 0600 file (never env/argv), accepts JSON/JSONL on stdin or
+  file, preserves a valid caller hex/UUID id and generates a fresh CSPRNG 16B/32hex id before
+  attempt 1 when absent/invalid, and reuses the same id/body for bounded retries with ~100ms x
+  attempt backoff (numeric Retry-After capped at 1s) and a total deadline per attempt; timeout/
+  error/skip exits 0 so caller flows are unaffected. Missing/removed/unreadable state dir,
+  auth.token or allowed_pairs, or a pair not allowed by config, is a skip with sanitized typed
+  error JSON on stderr (no value/secret echo) and exit 0; only usage/flag errors (unknown/missing/
+  invalid flags or endpoint) return non-zero. Correlate with
+  `--harness/--actor/--outcome/--card/--issue/--pr/--step/--token-type` and public `run_id` via
+  `--run-id` or `TRACEPATROL_RUN_ID`. Do not put tokens in environment or arguments. Default
+  port 4318 remains for local convenience; the R6.2.3 pilot must pass explicit non-4318 `--port`
+  on serve and `--url` on emit.
+- Allowlist-widening compatibility: events carrying the new tracepatrol correlation keys hash
+  differently on R6.2.1 (old main dropped them); no real stored events carried these keys, schema
+  is unchanged, and events without new keys replay/export identically.
+- Native Claude minimum map: `model -> gen_ai.request.model`, `type -> tracepatrol.token.type`
+  (input/output/cacheRead/cacheCreation; unknown native drops); `claude_code.*` metric names must
+  be individually allowlisted; cumulative/retry metric points are not summed as usage. Native
+  card/pr can only be attached at session start via resource attrs; mid-session correlation uses
+  `run_id` + emit flow events (R6.2.2 adapters/wrappers and R6.2.3 pilot remain out of scope).

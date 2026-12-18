@@ -47,6 +47,11 @@ fn allow_config() -> AllowConfig {
     config.allowed_names.insert("safe-tool".to_string());
     config.allowed_names.insert("safe-name".to_string());
     config.allowed_names.insert("safe-metric".to_string());
+    config.allowed_names.insert("safe-model".to_string());
+    config
+        .allowed_names
+        .insert("claude_code.token.usage".to_string());
+    config.allowed_names.insert("safe-tool".to_string());
     config.allowed_sessions.insert("safe-session".to_string());
     config.allowed_terminals.insert("safe-terminal".to_string());
     config
@@ -2337,4 +2342,1376 @@ async fn accept_emfile_with_low_rlimit_survives_and_recovers() {
     }
     assert!(recovered, "server did not recover after EMFILE flood");
     assert!(guard.alive(), "server exited after EMFILE recovery");
+}
+
+// ---- R6.2.1: typed correlation extension, /v1/trace, emit ----
+
+fn trace_log_event(id: Option<&str>, time: u64, extra: Value) -> Value {
+    let mut event = json!({
+        "schema": "trace/1",
+        "project": "patrolworks",
+        "repository": "tracepatrol",
+        "kind": "log",
+        "event_time": time
+    });
+    if let Some(id) = id {
+        event["id"] = Value::String(id.to_string());
+    }
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            event[key] = value;
+        }
+    }
+    event
+}
+
+fn ndjson_body(events: &[Value]) -> Vec<u8> {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&tracepatrol::canonical::canonical_json(event).unwrap());
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
+async fn trace_post(running: &Running, events: &[Value], headers: &[(&str, &str)]) -> Reply {
+    post(
+        running,
+        "/v1/trace",
+        "application/x-ndjson",
+        &ndjson_body(events),
+        headers,
+    )
+    .await
+}
+
+#[test]
+fn typed_correlation_attrs_ranges_enums_drop_and_metric_name_rejection() {
+    use tracepatrol::config::AllowConfig;
+    use tracepatrol::trace1::{normalize_json_line, IngestMode};
+    let mut config = AllowConfig::default();
+    config.add_pair("patrolworks:tracepatrol").unwrap();
+    config
+        .allowed_names
+        .insert("claude_code.token.usage".to_string());
+    config.allowed_names.insert("safe-tool".to_string());
+    let pair = Some(("patrolworks", "tracepatrol"));
+    let run = "0123456789abcdef0123456789abcdef";
+    let valid = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"log","event_time":1,
+        "attributes":{
+            "tracepatrol.card": 1,
+            "tracepatrol.issue": 9223372036854775807u64,
+            "tracepatrol.pr": 42,
+            "tracepatrol.step":"dispatch",
+            "tracepatrol.run_id": run,
+            "tracepatrol.token.type":"cache_creation",
+            "tracepatrol.terminal":"missing-allow",
+            "tracepatrol.session_id":"raw-session"
+        }
+    });
+    let event = normalize_json_line(
+        valid.to_string().as_bytes(),
+        &config,
+        IngestMode::Common,
+        pair,
+    )
+    .unwrap();
+    let canonical = event.canonical_ingress_json().unwrap();
+    for needle in [
+        r#""tracepatrol.card":1"#,
+        r#""tracepatrol.issue":9223372036854775807"#,
+        r#""tracepatrol.pr":42"#,
+        r#""tracepatrol.step":"dispatch""#,
+        r#""tracepatrol.token.type":"cache_creation""#,
+    ] {
+        assert!(canonical.contains(needle), "missing {needle}: {canonical}");
+    }
+    assert!(canonical.contains(run));
+    assert!(!canonical.contains("missing-allow"));
+    assert!(!canonical.contains("raw-session"));
+
+    let invalid_values = [
+        ("tracepatrol.card", json!(0)),
+        ("tracepatrol.card", json!(9223372036854775808u64)),
+        ("tracepatrol.card", json!("5")),
+        ("tracepatrol.issue", json!(-1)),
+        ("tracepatrol.pr", json!(1.5)),
+        ("tracepatrol.step", json!("unknown-step")),
+        ("tracepatrol.step", json!(3)),
+        (
+            "tracepatrol.run_id",
+            json!("0123456789ABCDEF0123456789ABCDEF"),
+        ),
+        ("tracepatrol.run_id", json!("raw-session-id")),
+        ("tracepatrol.run_id", json!("0123456789abcdef")),
+        ("tracepatrol.token.type", json!("total")),
+        ("tracepatrol.token.type", json!("unknown")), // valid explicit unknown is kept below
+    ];
+    for (key, bad) in invalid_values.iter().take(11) {
+        let mut attrs = serde_json::Map::new();
+        attrs.insert((*key).to_string(), bad.clone());
+        attrs.insert(
+            "tool.name".to_string(),
+            Value::String("safe-tool".to_string()),
+        );
+        let line = json!({
+            "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+            "kind":"log","event_time":2,"attributes": attrs
+        });
+        let event = normalize_json_line(
+            line.to_string().as_bytes(),
+            &config,
+            IngestMode::Common,
+            pair,
+        )
+        .unwrap();
+        let canonical = event.canonical_ingress_json().unwrap();
+        assert!(
+            canonical.contains("tool.name"),
+            "event must be accepted: {key} {canonical}"
+        );
+        assert!(
+            !canonical.contains(key),
+            "invalid {key} must drop: {canonical}"
+        );
+        assert!(!canonical.contains("unknown-step"));
+    }
+    // Explicit unknown token type is a valid enum value.
+    let explicit_unknown = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"log","event_time":3,
+        "attributes":{"tracepatrol.token.type":"unknown"}
+    });
+    let canonical = normalize_json_line(
+        explicit_unknown.to_string().as_bytes(),
+        &config,
+        IngestMode::Common,
+        pair,
+    )
+    .unwrap()
+    .canonical_ingress_json()
+    .unwrap();
+    assert!(canonical.contains(r#""tracepatrol.token.type":"unknown""#));
+    // metric_name outside allowed_names is permanent rejection (not empty success).
+    let bad_metric = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"metric","event_time":4,"metric_name":"not.allowed",
+        "instrument":"gauge","value":"1"
+    });
+    assert!(normalize_json_line(
+        bad_metric.to_string().as_bytes(),
+        &config,
+        IngestMode::Common,
+        pair
+    )
+    .is_err());
+    // Allowed claude_code.* exact name works; cumulative/retry points are not summed.
+    let claude_metric = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"metric","event_time":5,"metric_name":"claude_code.token.usage",
+        "instrument":"sum","temporality":"cumulative","is_monotonic":true,
+        "value":"10","attributes":{"type":"input","model":"safe-model"}
+    });
+    assert!(normalize_json_line(
+        claude_metric.to_string().as_bytes(),
+        &config,
+        IngestMode::Common,
+        pair
+    )
+    .is_ok());
+}
+
+#[tokio::test]
+async fn otlp_context_precedence_conflict_drop_and_two_concurrent_runs() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
+    let run_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let run_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let context_body = |resource_attrs: Value, record_attrs: Value| {
+        serde_json::to_vec(&json!({
+            "resourceLogs": [{
+                "resource": {"attributes": resource_attrs},
+                "scopeLogs": [{"logRecords": [{
+                    "timeUnixNano":"1000","severityNumber":9,
+                    "attributes": record_attrs
+                }]}]
+            }]
+        }))
+        .unwrap()
+    };
+    // Record attr > resource attr > header precedence and persisted context fields.
+    let body_precedence = context_body(
+        json!([
+            {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+            {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}},
+            {"key":"tracepatrol.harness","value":{"stringValue":"claude-code"}},
+            {"key":"tracepatrol.actor","value":{"stringValue":"agent"}},
+            {"key":"tracepatrol.run_id","value":{"stringValue":run_a}},
+            {"key":"tracepatrol.card","value":{"intValue":"10"}}
+        ]),
+        json!([
+            {"key":"tracepatrol.card","value":{"intValue":"10"}},
+            {"key":"tracepatrol.issue","value":{"intValue":"2"}},
+            {"key":"tracepatrol.pr","value":{"intValue":"3"}},
+            {"key":"tracepatrol.step","value":{"stringValue":"dispatch"}},
+            {"key":"tracepatrol.token.type","value":{"stringValue":"cache_read"}}
+        ]),
+    );
+    let reply = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &body_precedence,
+        &[
+            ("X-Tracepatrol-Harness", "claude-code"),
+            ("X-Tracepatrol-Actor", "agent"),
+            ("X-Tracepatrol-Run-Id", run_a),
+        ],
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 1);
+    let event = &rows[0].event;
+    assert_eq!(event.harness.as_deref(), Some("claude-code"));
+    assert_eq!(event.actor.map(|a| a.as_str()), Some("agent"));
+    let attrs = serde_json::to_string(&event.attributes).unwrap();
+    assert!(attrs.contains("\"tracepatrol.card\":10"));
+    assert!(attrs.contains("\"tracepatrol.issue\":2"));
+    assert!(attrs.contains("\"tracepatrol.pr\":3"));
+    assert!(attrs.contains("\"tracepatrol.step\":\"dispatch\""));
+    assert!(attrs.contains(&format!("\"tracepatrol.run_id\":\"{run_a}\"")));
+
+    // Conflicting resource vs header context -> 400 zero whole request.
+    let conflict = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &body_precedence,
+        &[("X-Tracepatrol-Harness", "codex")],
+    )
+    .await;
+    assert_eq!(conflict.status, 400);
+    assert_eq!(query_rows(&running.state).len(), 1);
+
+    // Record vs resource differing present values conflict -> 400 zero.
+    let card_conflict = context_body(
+        json!([
+            {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+            {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}},
+            {"key":"tracepatrol.card","value":{"intValue":"5"}}
+        ]),
+        json!([{"key":"tracepatrol.card","value":{"intValue":"10"}}]),
+    );
+    let reply = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &card_conflict,
+        &[],
+    )
+    .await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(query_rows(&running.state).len(), 1);
+
+    // Invalid record attr drops field without falling back to resource/header; event accepted.
+    let invalid_record = context_body(
+        json!([
+            {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+            {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}},
+            {"key":"tracepatrol.harness","value":{"stringValue":"claude-code"}},
+            {"key":"tracepatrol.card","value":{"intValue":"5"}}
+        ]),
+        json!([
+            {"key":"tracepatrol.card","value":{"stringValue":"not-int"}},
+            {"key":"tracepatrol.step","value":{"stringValue":"bogus"}}
+        ]),
+    );
+    let reply = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &invalid_record,
+        &[],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 2);
+    let attrs = serde_json::to_string(&rows[1].event.attributes).unwrap();
+    assert!(
+        !attrs.contains("tracepatrol.card"),
+        "no fallback to resource card: {attrs}"
+    );
+    assert!(!attrs.contains("tracepatrol.step"));
+    assert!(!attrs.contains("not-int"));
+    assert_eq!(rows[1].event.harness.as_deref(), Some("claude-code"));
+
+    // Header card 0 lower bound is invalid -> drop field with no fallback/conflict (event
+    // still has record card 5; invalid higher/sibling source must not create a 0 conflict).
+    let header_card_zero_body = context_body(
+        json!([
+            {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+            {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}}
+        ]),
+        json!([{"key":"tracepatrol.card","value":{"intValue":"5"}}]),
+    );
+    let reply = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &header_card_zero_body,
+        &[("X-Tracepatrol-Card", "0")],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let attrs = serde_json::to_string(&query_rows(&running.state).last().unwrap().event.attributes)
+        .unwrap();
+    assert!(!attrs.contains("tracepatrol.card"), "{attrs}");
+
+    // Header-only invalid value drops field; no echo; unknown header harness maps other.
+    let header_only = post(
+        &running,
+        "/v1/logs",
+        "application/json",
+        &body,
+        &[("X-Tracepatrol-Harness", "unknown-harness")],
+    )
+    .await;
+    assert_eq!(header_only.status, 200);
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.last().unwrap().event.harness.as_deref(), Some("other"));
+
+    // Two concurrent sessions same repo/card with distinct run_ids persist distinct run_ids.
+    let session_body = |run: &str| {
+        context_body(
+            json!([
+                {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+                {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}},
+                {"key":"tracepatrol.run_id","value":{"stringValue":run}},
+                {"key":"tracepatrol.card","value":{"intValue":"77"}}
+            ]),
+            json!([]),
+        )
+    };
+    let run_a_owned = run_a.to_string();
+    let run_b_owned = run_b.to_string();
+    let addr = running.addr;
+    let body_a = session_body(&run_a_owned);
+    let body_b = session_body(&run_b_owned);
+    let raw_a = make_request(
+        addr,
+        "POST",
+        "/v1/logs",
+        Some(TOKEN),
+        Some("application/json"),
+        None,
+        &[],
+        &body_a,
+    );
+    let raw_b = make_request(
+        addr,
+        "POST",
+        "/v1/logs",
+        Some(TOKEN),
+        Some("application/json"),
+        None,
+        &[],
+        &body_b,
+    );
+    let (reply_a, reply_b) = tokio::join!(send_raw(addr, raw_a), send_raw(addr, raw_b));
+    assert_eq!(reply_a.status, 200);
+    assert_eq!(reply_b.status, 200);
+    let rows = query_rows(&running.state);
+    let run_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.event
+                .attributes
+                .get("tracepatrol.run_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|id| id == run_a || id == run_b)
+        .collect();
+    assert!(run_ids.contains(&run_a.to_string()));
+    assert!(run_ids.contains(&run_b.to_string()));
+    let session_has = |run: &str| {
+        rows.iter()
+            .filter(|row| {
+                row.event
+                    .attributes
+                    .get("tracepatrol.run_id")
+                    .and_then(Value::as_str)
+                    == Some(run)
+                    && row
+                        .event
+                        .attributes
+                        .get("tracepatrol.card")
+                        .and_then(Value::as_u64)
+                        == Some(77)
+            })
+            .count()
+    };
+    assert_eq!(session_has(run_a), 1);
+    assert_eq!(session_has(run_b), 1);
+
+    // Claude native mapping: model -> gen_ai.request.model; type token types map; unknown drops.
+    for (native, expected) in [
+        ("input", Some("input")),
+        ("output", Some("output")),
+        ("cacheRead", Some("cache_read")),
+        ("cacheCreation", Some("cache_creation")),
+        ("weird", None),
+    ] {
+        let native_body = context_body(
+            json!([
+                {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+                {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}}
+            ]),
+            json!([
+                {"key":"model","value":{"stringValue":"safe-model"}},
+                {"key":"type","value":{"stringValue":native}}
+            ]),
+        );
+        let reply = post(&running, "/v1/logs", "application/json", &native_body, &[]).await;
+        assert_eq!(reply.status, 200);
+        let rows = query_rows(&running.state);
+        let attrs = serde_json::to_string(&rows.last().unwrap().event.attributes).unwrap();
+        assert!(
+            attrs.contains(r#""gen_ai.request.model":"safe-model""#),
+            "{attrs}"
+        );
+        match expected {
+            Some(token) => assert!(
+                attrs.contains(&format!(r#""tracepatrol.token.type":"{token}""#)),
+                "{attrs}"
+            ),
+            None => assert!(!attrs.contains("tracepatrol.token.type"), "{attrs}"),
+        }
+        assert!(!attrs.contains("\"model\""));
+        assert!(!attrs.contains("\"type\""));
+    }
+}
+
+#[tokio::test]
+async fn trace_endpoint_auth_media_gzip_limits_empty_and_redaction() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let event = trace_log_event(None, 1000, json!({}));
+    let body = ndjson_body(std::slice::from_ref(&event));
+
+    let missing = send_raw(
+        running.addr,
+        make_request(
+            running.addr,
+            "POST",
+            "/v1/trace",
+            None,
+            Some("application/x-ndjson"),
+            None,
+            &[],
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(missing.status, 401);
+    assert_eq!(missing.content_type(), "application/json");
+    assert!(missing.json()["error"].is_null());
+    assert!(missing.json()["code"].is_number());
+    let origin = post(
+        &running,
+        "/v1/trace",
+        "application/x-ndjson",
+        &body,
+        &[("Origin", "http://evil")],
+    )
+    .await;
+    assert_eq!(origin.status, 403);
+    assert_eq!(origin.content_type(), "application/json");
+    let bad_host = send_raw(
+        running.addr,
+        make_request(
+            running.addr,
+            "POST",
+            "/v1/trace",
+            Some(TOKEN),
+            Some("application/x-ndjson"),
+            None,
+            &[("Host", "evil")],
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(bad_host.status, 403);
+    let wrong_ct = post(&running, "/v1/trace", "application/json", &body, &[]).await;
+    assert_eq!(wrong_ct.status, 415);
+    assert_eq!(wrong_ct.content_type(), "application/json");
+    let empty = post(&running, "/v1/trace", "application/x-ndjson", b"\n \n", &[]).await;
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.json(), json!({"accepted":0,"duplicates":0}));
+    let gz = gzip(&body);
+    let gz_reply = send_raw(
+        running.addr,
+        make_request(
+            running.addr,
+            "POST",
+            "/v1/trace",
+            Some(TOKEN),
+            Some("application/x-ndjson"),
+            Some("gzip"),
+            &[],
+            &gz,
+        ),
+    )
+    .await;
+    assert_eq!(gz_reply.status, 200);
+    assert_eq!(query_rows(&running.state).len(), 1);
+    let mut multi = gz.clone();
+    multi.extend_from_slice(&gz);
+    let multi_reply = send_raw(
+        running.addr,
+        make_request(
+            running.addr,
+            "POST",
+            "/v1/trace",
+            Some(TOKEN),
+            Some("application/x-ndjson"),
+            Some("gzip"),
+            &[],
+            &multi,
+        ),
+    )
+    .await;
+    assert_eq!(multi_reply.status, 400);
+    assert_eq!(multi_reply.content_type(), "application/json");
+
+    // Writer fields / export envelope rejected 400 zero; no raw body/canary echo or leakage.
+    let canary = random_canary("tracecanary");
+    let with_writer = trace_log_event(
+        None,
+        1001,
+        json!({"store":{"store_id":"x","seq":1,"observed_at":1}}),
+    );
+    let bad_batch = ndjson_body(&[event.clone(), with_writer]);
+    let reply = post(
+        &running,
+        "/v1/trace",
+        "application/x-ndjson",
+        &bad_batch,
+        &[],
+    )
+    .await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.content_type(), "application/json");
+    assert_eq!(query_rows(&running.state).len(), 1);
+    let with_canary = trace_log_event(
+        None,
+        1002,
+        json!({
+            "attributes":{
+                "token": canary.clone(),
+                "prompt": canary.clone(),
+                "tool.name":"safe-tool",
+                "tracepatrol.card":11,
+                "tracepatrol.step":"card"
+            }
+        }),
+    );
+    let raw_body = ndjson_body(&[with_canary]);
+    let reply = post(
+        &running,
+        "/v1/trace",
+        "application/x-ndjson",
+        &raw_body,
+        &[],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert!(!String::from_utf8_lossy(&reply.body).contains(&canary));
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).unwrap();
+    let canary_obj = Canary::new("trace", canary.clone().into_bytes(), &key);
+    scan_state_dir(
+        "trace-endpoint-state",
+        &running.state,
+        std::slice::from_ref(&canary_obj),
+    );
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 2);
+    let attrs = serde_json::to_string(&rows[1].event.attributes).unwrap();
+    assert!(attrs.contains("\"tracepatrol.card\":11"));
+    assert!(attrs.contains("\"tracepatrol.step\":\"card\""));
+
+    // Lower record limit / wire limit on /v1/trace.
+    let mut limits = DEFAULT_LIMITS;
+    limits.max_records = 1;
+    let small = Running::start(limits, None).await;
+    let two = ndjson_body(&[event.clone(), event.clone()]);
+    assert_eq!(
+        post(&small, "/v1/trace", "application/x-ndjson", &two, &[])
+            .await
+            .status,
+        400
+    );
+    assert_eq!(query_rows(&small.state).len(), 0);
+    // Pre-auth global budget exhaustion on /v1/trace returns JSON Status 503 with Retry-After.
+    let mut budget_limits = DEFAULT_LIMITS;
+    budget_limits.global_budget_bytes = 10;
+    let budget = Running::start(budget_limits, None).await;
+    let reply = post(&budget, "/v1/trace", "application/x-ndjson", &body, &[]).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.content_type(), "application/json");
+    assert_eq!(
+        reply.headers.get("retry-after").map(String::as_str),
+        Some("1")
+    );
+    assert!(reply.json()["code"].is_number());
+    assert_eq!(query_rows(&budget.state).len(), 0);
+}
+
+#[tokio::test]
+async fn trace_endpoint_atomic_idempotency_conflicts_merges_and_response_limit() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    // Same id replay inside one batch: accepted 1 + duplicates 1 = 2 lines.
+    let e1 = trace_log_event(Some("11111111111111111111111111111111"), 1000, json!({}));
+    let reply = trace_post(&running, &[e1.clone(), e1.clone()], &[]).await;
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.json(), json!({"accepted":1,"duplicates":1}));
+    assert_eq!(query_rows(&running.state).len(), 1);
+
+    // Divergent payload with same id in a batch -> 400 zero whole batch (valid line lost too).
+    let conflict = trace_log_event(Some("22222222222222222222222222222222"), 2000, json!({}));
+    let conflict_variant =
+        trace_log_event(Some("22222222222222222222222222222222"), 2001, json!({}));
+    let valid_other = trace_log_event(Some("33333333333333333333333333333333"), 3000, json!({}));
+    let before = query_rows(&running.state).len();
+    let reply = trace_post(&running, &[valid_other, conflict, conflict_variant], &[]).await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.content_type(), "application/json");
+    assert_eq!(query_rows(&running.state).len(), before);
+
+    // Invalid line anywhere -> 400 zero entire batch.
+    let invalid_line = json!({"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":-1});
+    let reply = trace_post(&running, &[e1.clone(), invalid_line], &[]).await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(query_rows(&running.state).len(), 1);
+
+    // No id => at-least-once (both persist, no writer-invented id).
+    let no_id = trace_log_event(None, 4000, json!({}));
+    let reply = trace_post(&running, &[no_id.clone(), no_id.clone()], &[]).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json(), json!({"accepted":2,"duplicates":0}));
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .filter(|row| row.event.event_time == 4000)
+        .all(|row| row.event.id.is_none()));
+
+    // Span status merge counts as accepted (not duplicate); original replay later is duplicate.
+    let span_unknown = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"span","event_time":5000,"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "span_id":"bbbbbbbbbbbbbbbb","duration_ms":10,"status":"unknown"
+    });
+    let span_ok = json!({
+        "schema":"trace/1","project":"patrolworks","repository":"tracepatrol",
+        "kind":"span","event_time":5000,"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "span_id":"bbbbbbbbbbbbbbbb","duration_ms":10,"status":"ok"
+    });
+    let reply = trace_post(&running, std::slice::from_ref(&span_unknown), &[]).await;
+    assert_eq!(reply.json(), json!({"accepted":1,"duplicates":0}));
+    let reply = trace_post(&running, std::slice::from_ref(&span_ok), &[]).await;
+    assert_eq!(reply.json(), json!({"accepted":1,"duplicates":0}));
+    let reply = trace_post(&running, std::slice::from_ref(&span_unknown), &[]).await;
+    assert_eq!(reply.json(), json!({"accepted":0,"duplicates":1}));
+    let rows = query_rows(&running.state);
+    let span = rows
+        .iter()
+        .find(|row| row.event.trace_id.as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        .unwrap();
+    assert_eq!(span.event.status.map(|s| s.as_str()), Some("ok"));
+
+    // Context conflict event attr vs header -> 400 zero; invalid event attr drops no fallback.
+    let run = "cccccccccccccccccccccccccccccccc";
+    let other = "dddddddddddddddddddddddddddddddd";
+    let ctx_event = trace_log_event(None, 6000, json!({"attributes":{"tracepatrol.run_id":run}}));
+    let conflict = trace_post(
+        &running,
+        std::slice::from_ref(&ctx_event),
+        &[("X-Tracepatrol-Run-Id", other)],
+    )
+    .await;
+    assert_eq!(conflict.status, 400);
+    let invalid_ctx = trace_log_event(
+        None,
+        6001,
+        json!({"attributes":{"tracepatrol.run_id":"bad"}}),
+    );
+    let reply = trace_post(&running, &[invalid_ctx], &[("X-Tracepatrol-Run-Id", run)]).await;
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    let last = rows.last().unwrap();
+    assert!(!last.event.attributes.contains_key("tracepatrol.run_id"));
+    // Header card 0 is invalid lower bound: drop field (no conflict with event card).
+    let card_zero_event = trace_log_event(None, 6003, json!({"attributes":{"tracepatrol.card":5}}));
+    let reply = trace_post(
+        &running,
+        std::slice::from_ref(&card_zero_event),
+        &[("X-Tracepatrol-Card", "0")],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    assert!(!rows
+        .last()
+        .unwrap()
+        .event
+        .attributes
+        .contains_key("tracepatrol.card"));
+
+    let header_ctx = trace_log_event(
+        None,
+        6002,
+        json!({"harness":"claude-code","actor":"agent","outcome":"ok"}),
+    );
+    let reply = trace_post(
+        &running,
+        std::slice::from_ref(&header_ctx),
+        &[("X-Tracepatrol-Run-Id", run)],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    let rows = query_rows(&running.state);
+    let last = rows.last().unwrap();
+    assert_eq!(
+        last.event
+            .attributes
+            .get("tracepatrol.run_id")
+            .and_then(Value::as_str),
+        Some(run)
+    );
+    assert_eq!(last.event.harness.as_deref(), Some("claude-code"));
+    assert_eq!(last.event.actor.map(|a| a.as_str()), Some("agent"));
+
+    // Response size checked before commit (503 zero effect, no duplicate on retry).
+    let mut limits = DEFAULT_LIMITS;
+    limits.max_response_bytes = 8;
+    let small = Running::start(limits, None).await;
+    let one = trace_log_event(None, 7000, json!({}));
+    let reply = trace_post(&small, std::slice::from_ref(&one), &[]).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(
+        reply.headers.get("retry-after").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(reply.content_type(), "application/json");
+    assert_eq!(query_rows(&small.state).len(), 0);
+    let retry = trace_post(&small, &[one], &[]).await;
+    assert_eq!(retry.status, 503);
+    assert_eq!(query_rows(&small.state).len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_reads_token_only_from_file_generates_ids_and_skips_without_altering_exit() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    write_0600(&running.state.join("auth.token"), TOKEN.as_bytes());
+    let state = running.state.to_str().unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/trace", running.addr.port());
+    let event = json!({"schema":"trace/1","kind":"log","event_time":9000,"id":"custom-id-must-be-replaced"});
+    let env_token = random_canary("envtoken");
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "500",
+            "--retries",
+            "1",
+            "--harness",
+            "claude-code",
+            "--actor",
+            "agent",
+            "--outcome",
+            "ok",
+            "--run-id",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "--card",
+            "9",
+            "--issue",
+            "10",
+            "--pr",
+            "11",
+            "--step",
+            "pr",
+            "--token-type",
+            "output",
+        ],
+        event.to_string().as_bytes(),
+        &[("TRACEPATROL_TOKEN", env_token.as_str())],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"accepted\":1"));
+    assert!(!stdout.contains(TOKEN));
+    assert!(!stdout.contains(&env_token));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&env_token));
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 1);
+    let event = &rows[0].event;
+    let id = event.id.as_deref().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_ne!(id, "custom-id-must-be-replaced");
+    assert_eq!(event.project, "patrolworks");
+    assert_eq!(event.repository, "tracepatrol");
+    assert_eq!(event.harness.as_deref(), Some("claude-code"));
+    assert_eq!(event.actor.map(|a| a.as_str()), Some("agent"));
+    let attrs = serde_json::to_string(&event.attributes).unwrap();
+    assert!(attrs.contains(r#""tracepatrol.run_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee""#));
+    assert!(attrs.contains(r#""tracepatrol.card":9"#));
+    assert!(attrs.contains(r#""tracepatrol.issue":10"#));
+    assert!(attrs.contains(r#""tracepatrol.pr":11"#));
+    assert!(attrs.contains(r#""tracepatrol.step":"pr""#));
+    assert!(attrs.contains(r#""tracepatrol.token.type":"output""#));
+
+    // Valid caller-provided id is preserved (no overwrite); --card 0 is dropped without
+    // overriding an existing event card attribute.
+    let preserve_id = "abcdef0123456789";
+    let preserve_event = trace_log_event(
+        Some(preserve_id),
+        9004,
+        json!({"attributes":{"tracepatrol.card":5}}),
+    );
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "500",
+            "--card",
+            "0",
+        ],
+        preserve_event.to_string().as_bytes(),
+        &[],
+    );
+    assert!(out.status.success());
+    let rows = query_rows(&running.state);
+    let last = rows.last().unwrap();
+    assert_eq!(last.event.id.as_deref(), Some(preserve_id));
+    assert_eq!(
+        last.event
+            .attributes
+            .get("tracepatrol.card")
+            .and_then(Value::as_u64),
+        Some(5)
+    );
+
+    // Invalid optional correlation values drop without echo; public env run_id works.
+    let env_run = "ffffffffffffffffffffffffffffffff";
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "500",
+            "--card",
+            "not-a-number",
+        ],
+        trace_log_event(None, 9001, json!({}))
+            .to_string()
+            .as_bytes(),
+        &[("TRACEPATROL_RUN_ID", env_run)],
+    );
+    assert!(out.status.success());
+    let rows = query_rows(&running.state);
+    let attrs = serde_json::to_string(&rows.last().unwrap().event.attributes).unwrap();
+    assert!(!attrs.contains("tracepatrol.card"));
+    assert!(!attrs.contains("INVALID"));
+    assert!(attrs.contains(env_run));
+
+    // Missing receiver / timeout / skip keeps exit code 0 and bounded time; no token output.
+    let stalled = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let stalled_addr = stalled.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled.accept().await {
+            held.push(stream);
+            if held.len() >= 8 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+    let stalled_url = format!("http://127.0.0.1:{}/v1/trace", stalled_addr.port());
+    let started = std::time::Instant::now();
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &stalled_url,
+            "--timeout-ms",
+            "100",
+            "--retries",
+            "1",
+        ],
+        trace_log_event(None, 9002, json!({}))
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let elapsed = started.elapsed();
+    assert!(out.status.success(), "skip/timeout must keep exit 0");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "emit blocked too long: {elapsed:?}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(TOKEN));
+    stall_task.abort();
+    let _ = stall_task.await;
+
+    // Token is accepted only from 0600 file; missing/loose token is an error (no env fallback).
+    let dir = TestDir::new("emit-no-token");
+    let empty_state = dir.state_dir();
+    create_state_dir(&empty_state);
+    let out = run_bin_env(
+        &[
+            "emit",
+            "--state-dir",
+            empty_state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+        ],
+        trace_log_event(None, 9003, json!({}))
+            .to_string()
+            .as_bytes(),
+        &[("TRACEPATROL_TOKEN", TOKEN)],
+    );
+    assert!(out.status.success(), "missing token must skip exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_retry_preserves_same_id_and_lost_ack_yields_duplicates_one() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    write_0600(&running.state.join("auth.token"), TOKEN.as_bytes());
+    // Proxy: first request forwarded to server (commits) then response dropped; second relays.
+    let proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let server_addr = running.addr;
+    let proxy_task = tokio::spawn(async move {
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        for attempt in 0..2 {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let request = read_full_http_request(&mut client).await;
+            bodies.push(request.clone());
+            let forwarded = String::from_utf8_lossy(&request).replace(
+                &format!("Host: 127.0.0.1:{}", proxy_addr.port()),
+                &format!("Host: 127.0.0.1:{}", server_addr.port()),
+            );
+            let mut upstream = TcpStream::connect(server_addr).await.unwrap();
+            upstream.write_all(forwarded.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            upstream.read_to_end(&mut response).await.unwrap();
+            if attempt == 1 {
+                client.write_all(&response).await.unwrap();
+            }
+            drop(client);
+        }
+        bodies
+    });
+    let state = running.state.to_str().unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/trace", proxy_addr.port());
+    let out = run_bin(
+        &[
+            "emit",
+            "--state-dir",
+            state,
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+            "--url",
+            &url,
+            "--timeout-ms",
+            "3000",
+            "--retries",
+            "2",
+            "--card",
+            "21",
+            "--step",
+            "ci",
+        ],
+        trace_log_event(None, 9100, json!({}))
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("emit final response json");
+    assert_eq!(parsed["accepted"], 0);
+    assert_eq!(parsed["duplicates"], 1);
+    let bodies = proxy_task.await.unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0], bodies[1],
+        "retry must preserve exact body and generated id"
+    );
+    assert_eq!(query_rows(&running.state).len(), 1);
+}
+
+async fn read_full_http_request(stream: &mut TcpStream) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut content_length = 0usize;
+    let mut header_end = None;
+    loop {
+        if header_end.is_none() {
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos);
+                let head = String::from_utf8_lossy(&data[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = header_end {
+            if data.len() >= pos + 4 + content_length {
+                data.truncate(pos + 4 + content_length);
+                return data;
+            }
+        }
+        let read = stream.read(&mut buffer).await.unwrap();
+        if read == 0 {
+            return data;
+        }
+        data.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn json_error_code(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let value: Value = match serde_json::from_str(stderr.trim()) {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+    value["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_local_unavailability_skips_exit_zero_only_usage_flags_nonzero() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let url = format!("http://127.0.0.1:{}/v1/trace", running.addr.port());
+    let event = trace_log_event(None, 9200, json!({})).to_string();
+    let dir = TestDir::new("emit-skip-state");
+    let state = dir.state_dir();
+    let env_canary = random_canary("emitcanary");
+    let base_args = [
+        "emit",
+        "--project",
+        "patrolworks",
+        "--repository",
+        "tracepatrol",
+        "--url",
+        &url,
+    ];
+
+    // 1) State dir missing -> skip exit 0 with sanitized typed error on stderr.
+    let missing_state = dir.path.join("missing-state");
+    let mut args = base_args.to_vec();
+    args.extend(["--state-dir", missing_state.to_str().unwrap()]);
+    let out = run_bin_env(
+        &args,
+        event.as_bytes(),
+        &[("TRACEPATROL_TOKEN", env_canary.as_str())],
+    );
+    assert!(out.status.success(), "missing state dir must exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&env_canary));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(missing_state.to_str().unwrap()));
+
+    // 2) auth.token removed (post-cleanup state) -> skip exit 0.
+    create_state_dir(&state);
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    let mut args = base_args.to_vec();
+    args.extend(["--state-dir", state.to_str().unwrap()]);
+    let out = run_bin_env(
+        &args,
+        event.as_bytes(),
+        &[("TRACEPATROL_TOKEN", env_canary.as_str())],
+    );
+    assert!(out.status.success(), "removed token must exit 0");
+    assert_eq!(json_error_code(&out), "not_found");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&env_canary));
+
+    // 3) allowed_pairs absent and no --allow-pair -> pair not allowed skip exit 0.
+    write_0600(&state.join("auth.token"), TOKEN.as_bytes());
+    std::fs::remove_file(state.join("allowed_pairs")).unwrap();
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "missing allowed_pairs must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+
+    // 4) allowed_pairs unreadable/loose permissions -> skip exit 0 seen as typed rejected.
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    std::fs::set_permissions(
+        state.join("allowed_pairs"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "loose allowed_pairs must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+    std::fs::set_permissions(
+        state.join("allowed_pairs"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    // 5) Pair not permitted -> skip exit 0 without value echo; no rows added.
+    write_0600(&state.join("allowed_pairs"), b"other:otherrepo\n");
+    let out = run_bin_env(&args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "disallowed pair must exit 0");
+    assert_eq!(json_error_code(&out), "rejected");
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("tracepatrol"));
+    assert_eq!(query_rows(&running.state).len(), 0);
+
+    // 6) Receiver unavailable/timeout preserved as exit 0.
+    let stalled = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let stalled_url = format!(
+        "http://127.0.0.1:{}/v1/trace",
+        stalled.local_addr().unwrap().port()
+    );
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled.accept().await {
+            held.push(stream);
+            if held.len() >= 4 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    write_0600(&state.join("allowed_pairs"), b"patrolworks:tracepatrol\n");
+    let mut stall_args = base_args.to_vec();
+    let url_pos = stall_args.iter().position(|a| *a == "--url").unwrap() + 1;
+    stall_args[url_pos] = stalled_url.as_str();
+    stall_args.extend([
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--timeout-ms",
+        "80",
+        "--retries",
+        "1",
+    ]);
+    let out = run_bin_env(&stall_args, event.as_bytes(), &[]);
+    assert!(out.status.success(), "timeout must exit 0");
+    assert!(query_rows(&running.state).is_empty());
+    stall_task.abort();
+    let _ = stall_task.await;
+
+    // 7) 429/503 responses are retried bounded and skip with exit 0.
+    for status in [429u16, 503u16] {
+        let stub = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let stub_url = format!(
+            "http://127.0.0.1:{}/v1/trace",
+            stub.local_addr().unwrap().port()
+        );
+        let stub_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = stub.accept().await {
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            }
+        });
+        let mut args = base_args.to_vec();
+        let url_pos = args.iter().position(|a| *a == "--url").unwrap() + 1;
+        args[url_pos] = stub_url.as_str();
+        args.extend(["--state-dir", state.to_str().unwrap(), "--retries", "1"]);
+        let started = std::time::Instant::now();
+        let out = run_bin_env(&args, event.as_bytes(), &[]);
+        let elapsed = started.elapsed();
+        assert!(out.status.success(), "HTTP {status} skip must exit 0");
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "retry backoff missing: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry/backoff unbounded: {elapsed:?}"
+        );
+        let _ = stub_task.await;
+    }
+
+    // 8) Only usage/flag errors return non-zero (unknown flag, missing required flag, bad endpoint).
+    for bad_args in [
+        vec!["emit", "--bogus"],
+        vec!["emit", "--state-dir", state.to_str().unwrap()],
+        vec![
+            "emit",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--url",
+            "http://example.com/v1/trace",
+        ],
+    ] {
+        let out = run_bin_env(&bad_args, b"", &[]);
+        assert!(
+            !out.status.success(),
+            "usage error must be non-zero: {bad_args:?}"
+        );
+        assert!(!json_error_code(&out).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_read_deadline_is_total_per_attempt_against_slow_trickle() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    write_0600(&running.state.join("auth.token"), TOKEN.as_bytes());
+    write_0600(
+        &running.state.join("allowed_pairs"),
+        b"patrolworks:tracepatrol\n",
+    );
+    let trickle = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let trickle_url = format!(
+        "http://127.0.0.1:{}/v1/trace",
+        trickle.local_addr().unwrap().port()
+    );
+    let trickle_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = trickle.accept().await {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                .await;
+            for _ in 0..100 {
+                if stream.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let out = run_bin(
+        &[
+            "emit",
+            "--state-dir",
+            running.state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--url",
+            &trickle_url,
+            "--timeout-ms",
+            "120",
+            "--retries",
+            "1",
+        ],
+        trace_log_event(None, 9300, json!({}))
+            .to_string()
+            .as_bytes(),
+    );
+    let elapsed = started.elapsed();
+    assert!(out.status.success(), "slow trickle must skip exit 0");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "emit read deadline renewed per read instead of total attempt: {elapsed:?}"
+    );
+    trickle_task.abort();
+    let _ = trickle_task.await;
 }
