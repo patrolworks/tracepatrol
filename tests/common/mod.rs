@@ -85,12 +85,15 @@ pub fn run_bin(args: &[&str], stdin: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn tracepatrol");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(stdin)
-        .expect("write stdin");
+    if let Err(error) = child.stdin.as_mut().unwrap().write_all(stdin) {
+        // A command that rejects its arguments/state before reading stdin may exit first;
+        // closing the pipe is expected for rejected-input tests and must not race-fail them.
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "write stdin: {error}"
+        );
+    }
     child.wait_with_output().expect("wait tracepatrol")
 }
 
