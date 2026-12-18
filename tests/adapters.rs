@@ -963,7 +963,7 @@ async fn wrapper_sigint_to_process_group_kills_child_and_reraises_sigint() {
             command
                 .args([
                     "-c",
-                    "import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
+                    "import os,signal,sys; os.setsid(); signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGQUIT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])",
                     &script("hc-flow.sh"),
                     "--state-dir",
                     &state,
