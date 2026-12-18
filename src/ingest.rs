@@ -13,17 +13,19 @@ pub fn normalize_batch(
 ) -> Result<Vec<Event>, TraceError> {
     let text = std::str::from_utf8(input).map_err(|_| TraceError::InvalidJson)?;
     let mut events = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        events.push(normalize_json_line(
-            line.as_bytes(),
-            config,
-            mode,
-            cli_pair,
-        )?);
+        let event =
+            normalize_json_line(line.as_bytes(), config, mode, cli_pair).map_err(|error| {
+                TraceError::BatchLine {
+                    line: index + 1,
+                    source: Box::new(error),
+                }
+            })?;
+        events.push(event);
     }
     Ok(events)
 }

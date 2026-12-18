@@ -471,6 +471,19 @@ fn cursor_prune_export_session_contract() {
         5
     );
 
+    // Multiple criteria intersect: age excludes everything while max_bytes would delete all,
+    // so the combined conservative cutoff deletes nothing.
+    let combined_dry = writer
+        .prune(&PruneOptions {
+            older_than_seconds: Some(3600),
+            max_bytes: Some(1),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(combined_dry.deleted, 0);
+    assert_eq!(writer.meta().unwrap().last_pruned_seq, 0);
+
     // Prune prefix 2: cursor 0/1 expired; cursor 2 valid and reads seq > 2.
     let pruned = writer
         .prune(&PruneOptions {

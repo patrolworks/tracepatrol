@@ -162,7 +162,25 @@ fn export_cli_pagination_cursor_prune_flags_and_usage_errors() {
     );
     assert_eq!(error_code(&filtered_prune2), "usage");
 
-    // Max-bytes prune is prefix-only and respects dry-run.
+    // Max-bytes prune is prefix-only and respects dry-run; combined criteria intersect.
+    let combined = json_line(
+        run_ok(
+            &[
+                "prune",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--older-than-seconds",
+                "3600",
+                "--max-bytes",
+                "1",
+                "--dry-run",
+            ],
+            b"",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(combined["dry_run"], true);
+    assert_eq!(combined["deleted"], 0);
     let dry = json_line(
         run_ok(
             &[
@@ -230,6 +248,103 @@ fn export_cli_pagination_cursor_prune_flags_and_usage_errors() {
     assert!(version.starts_with("tracepatrol "));
     let help = run_ok(&["--help"], b"");
     assert!(help.contains("tracepatrol ingest"));
+    assert!(help.contains("tail is a one-shot query"));
+    assert!(help.contains("criteria intersect"));
+
+    // Batch rejection includes the 1-based line index and never echoes the invalid value.
+    let batch_bad = run_bin(
+        &[
+            "ingest",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+            "--allow-pair",
+            "patrolworks:tracepatrol",
+        ],
+        b"{\"schema\":\"trace/1\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"kind\":\"log\",\"event_time\":1}\n{\"schema\":\"trace/1\",\"project\":\"patrolworks\",\"repository\":\"tracepatrol\",\"kind\":\"badvalue-must-not-leak\",\"event_time\":2}\n",
+    );
+    assert_eq!(error_code(&batch_bad), "rejected");
+    let batch_stderr = String::from_utf8_lossy(&batch_bad.stderr);
+    assert!(batch_stderr.contains("line 2"));
+    assert!(!batch_stderr.contains("badvalue-must-not-leak"));
+}
+
+#[test]
+fn export_cli_failure_keeps_existing_output_and_removes_temp() {
+    let dir = TestDir::new("export-atomic");
+    let state = dir.state_dir();
+    write_allowed_pairs(&state, &["patrolworks:tracepatrol"]);
+    let ingest = run_bin(
+        &[
+            "ingest",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--project",
+            "patrolworks",
+            "--repository",
+            "tracepatrol",
+        ],
+        EVENTS.as_bytes(),
+    );
+    assert!(ingest.status.success());
+    let prune = run_ok(
+        &[
+            "prune",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--prefix-seq",
+            "2",
+        ],
+        b"",
+    );
+    assert_eq!(json_line(prune.as_bytes())["deleted"], 2);
+
+    let existing = dir.path.join("existing.jsonl");
+    write_0600(&existing, b"previous-complete-output\n");
+    let failed = run_bin(
+        &[
+            "export",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--cursor",
+            "0",
+            "--output",
+            existing.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(error_code(&failed), "cursor_expired");
+    assert_eq!(fs::read(&existing).unwrap(), b"previous-complete-output\n");
+
+    let fresh = dir.path.join("fresh.jsonl");
+    let failed_new = run_bin(
+        &[
+            "export",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--cursor",
+            "0",
+            "--output",
+            fresh.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(error_code(&failed_new), "cursor_expired");
+    assert!(!fresh.exists());
+    let leftovers: Vec<String> = fs::read_dir(&dir.path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".tracepatrol-export-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover temp files: {}",
+        leftovers.len()
+    );
 }
 
 #[test]

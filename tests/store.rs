@@ -533,3 +533,162 @@ fn sigkill_while_writer_active_reopens_cleanly_and_never_reuses_seq() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].seq, max_seq + 1);
 }
+
+fn ingest_pair_event(
+    state: &std::path::Path,
+    project: &str,
+    repository: &str,
+    id: &str,
+    allow_pair_flag: bool,
+) -> std::process::Output {
+    let line = format!(
+        r#"{{"schema":"trace/1","project":"{project}","repository":"{repository}","kind":"log","event_time":1,"id":"{id}"}}"#
+    );
+    let pair = format!("{project}:{repository}");
+    let mut args = vec![
+        "ingest",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--project",
+        project,
+        "--repository",
+        repository,
+    ];
+    if allow_pair_flag {
+        args.push("--allow-pair");
+        args.push(&pair);
+    }
+    run_bin(&args, line.as_bytes())
+}
+
+#[test]
+fn repository_owner_is_unique_across_invocations_config_edits_and_prune() {
+    // A) Two CLI invocations using --allow-pair flags only: alpha:sharedrepo then beta:sharedrepo.
+    let dir_flags = TestDir::new("repo-owner-flags");
+    let state_flags = dir_flags.state_dir();
+    let first = ingest_pair_event(&state_flags, "alpha", "sharedrepo", "11110001", true);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(json_line(&first.stdout)["accepted"], 1);
+    let before_doctor = run_ok(
+        &["doctor", "--state-dir", state_flags.to_str().unwrap()],
+        b"",
+    );
+    let before_rows = json_lines(&run_ok(
+        &["query", "--state-dir", state_flags.to_str().unwrap()],
+        b"",
+    ));
+    assert_eq!(before_rows.len(), 1);
+    assert_eq!(before_rows[0]["project"], "alpha");
+
+    let conflict = ingest_pair_event(&state_flags, "beta", "sharedrepo", "22220002", true);
+    assert!(
+        !conflict.status.success(),
+        "second project must be rejected"
+    );
+    assert_eq!(error_code(&conflict), "conflict");
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(!stderr.contains("alpha"));
+    assert!(!stderr.contains("beta"));
+    assert!(!stderr.contains("sharedrepo"));
+    let after_doctor = run_ok(
+        &["doctor", "--state-dir", state_flags.to_str().unwrap()],
+        b"",
+    );
+    assert_eq!(
+        before_doctor, after_doctor,
+        "conflict must have zero effect"
+    );
+    let after_rows = json_lines(&run_ok(
+        &["query", "--state-dir", state_flags.to_str().unwrap()],
+        b"",
+    ));
+    assert_eq!(after_rows.len(), 1);
+    assert_eq!(after_rows[0]["project"], "alpha");
+
+    // Same repository + same project remains allowed, including replay and new id.
+    let replay = ingest_pair_event(&state_flags, "alpha", "sharedrepo", "11110001", true);
+    assert!(replay.status.success());
+    assert_eq!(json_line(&replay.stdout)["replayed"], 1);
+    let same_project = ingest_pair_event(&state_flags, "alpha", "sharedrepo", "33330003", true);
+    assert!(same_project.status.success());
+    assert_eq!(json_line(&same_project.stdout)["accepted"], 1);
+    let rows = json_lines(&run_ok(
+        &["query", "--state-dir", state_flags.to_str().unwrap()],
+        b"",
+    ));
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["project"] == "alpha"));
+
+    // B) Config file allowed_pairs edited between invocations.
+    let dir_config = TestDir::new("repo-owner-config");
+    let state_config = dir_config.state_dir();
+    write_allowed_pairs(&state_config, &["alpha:sharedrepo"]);
+    let first = ingest_pair_event(&state_config, "alpha", "sharedrepo", "aaaa0001", false);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    write_allowed_pairs(&state_config, &["beta:sharedrepo"]);
+    let conflict = ingest_pair_event(&state_config, "beta", "sharedrepo", "bbbb0002", false);
+    assert!(!conflict.status.success());
+    assert_eq!(error_code(&conflict), "conflict");
+    let rows = json_lines(&run_ok(
+        &["query", "--state-dir", state_config.to_str().unwrap()],
+        b"",
+    ));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["project"], "alpha");
+
+    // Registry survives prune: delete all events, then beta still conflicts, alpha still works.
+    let prune = run_ok(
+        &[
+            "prune",
+            "--state-dir",
+            state_config.to_str().unwrap(),
+            "--prefix-seq",
+            "99",
+        ],
+        b"",
+    );
+    assert_eq!(json_line(prune.as_bytes())["deleted"], 1);
+    let rows = json_lines(&run_ok(
+        &[
+            "query",
+            "--state-dir",
+            state_config.to_str().unwrap(),
+            "--cursor",
+            "1",
+        ],
+        b"",
+    ));
+    assert!(rows.is_empty());
+    let conflict_after_prune =
+        ingest_pair_event(&state_config, "beta", "sharedrepo", "bbbb0003", false);
+    assert!(!conflict_after_prune.status.success());
+    assert_eq!(error_code(&conflict_after_prune), "conflict");
+    write_allowed_pairs(&state_config, &["alpha:sharedrepo"]);
+    let allowed_after_prune =
+        ingest_pair_event(&state_config, "alpha", "sharedrepo", "aaaa0004", false);
+    assert!(
+        allowed_after_prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed_after_prune.stderr)
+    );
+    let rows = json_lines(&run_ok(
+        &[
+            "query",
+            "--state-dir",
+            state_config.to_str().unwrap(),
+            "--cursor",
+            "1",
+        ],
+        b"",
+    ));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["project"], "alpha");
+}

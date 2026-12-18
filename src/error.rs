@@ -33,6 +33,11 @@ pub enum TraceError {
     Timeout,
     #[error("usage error: {0}")]
     Usage(&'static str),
+    #[error("line {line}: {source}")]
+    BatchLine {
+        line: usize,
+        source: Box<TraceError>,
+    },
 }
 
 impl TraceError {
@@ -53,6 +58,7 @@ impl TraceError {
             Self::Database => "database_error",
             Self::Timeout => "timeout",
             Self::Usage(_) => "usage",
+            Self::BatchLine { source, .. } => source.code(),
         }
     }
 
@@ -73,6 +79,9 @@ impl TraceError {
             Self::Database => "database error".to_string(),
             Self::Timeout => "deadline exceeded".to_string(),
             Self::Usage(reason) => format!("usage error: {reason}"),
+            Self::BatchLine { line, source } => {
+                format!("line {line}: {}", source.message())
+            }
         }
     }
 }

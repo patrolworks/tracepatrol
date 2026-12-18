@@ -29,14 +29,16 @@ USAGE:
       [--cursor SEQ] [--store-id ID] [--limit N]
   tracepatrol export --state-dir DIR [--project P] [--repository R] [--kind log|span|metric] \\
       [--cursor SEQ] [--store-id ID] [--limit N] [--output FILE]
-  tracepatrol prune --state-dir DIR (--older-than-seconds N | --max-bytes N | --prefix-seq N) \\
+  tracepatrol prune --state-dir DIR [--older-than-seconds N] [--max-bytes N] [--prefix-seq N] \\
       [--dry-run]
   tracepatrol cursor --state-dir DIR [--store-id ID] [--seq SEQ]
   tracepatrol doctor --state-dir DIR
   tracepatrol --version | --help
 
 Defaults: --state-dir $HOME/.local/share/tracepatrol; query/tail/export limit 200 (max 1000).
-Prune is global and prefix-only by seq; filters apply only to query/tail/export.
+tail is a one-shot query (no follow); pass --cursor SEQ to resume after the last consumed seq.
+Prune is global and prefix-only by seq; filters apply only to query/tail/export. Multiple prune
+criteria intersect: prune deletes no more than the smallest cutoff of any criterion supplied.
 ";
 
 pub fn run(args: Vec<String>) -> Result<(), TraceError> {
@@ -355,40 +357,60 @@ fn cmd_export(args: Vec<String>) -> Result<(), TraceError> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return Err(TraceError::Io),
         };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(FILE_MODE)
-            .open(path)
-            .map_err(|_| TraceError::Io)?;
         let _ = meta;
-        let mut permissions = file.metadata().map_err(|_| TraceError::Io)?.permissions();
-        permissions.set_mode(FILE_MODE);
-        file.set_permissions(permissions)
-            .map_err(|_| TraceError::Io)?;
-        let mut emitted = 0usize;
-        loop {
-            let page = session.next_page()?;
-            if page.is_empty() {
-                break;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| TraceError::Io)?;
+        let temp_path = parent.join(format!(
+            ".tracepatrol-export-{}-{}.tmp",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        let write_result = (|| -> Result<(), TraceError> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(FILE_MODE)
+                .open(&temp_path)
+                .map_err(|_| TraceError::Io)?;
+            let mut permissions = file.metadata().map_err(|_| TraceError::Io)?.permissions();
+            permissions.set_mode(FILE_MODE);
+            file.set_permissions(permissions)
+                .map_err(|_| TraceError::Io)?;
+            let mut emitted = 0usize;
+            loop {
+                let page = session.next_page()?;
+                if page.is_empty() {
+                    break;
+                }
+                for stored in &page {
+                    let value =
+                        stored
+                            .event
+                            .export_value(&store_id, stored.seq, stored.observed_at)?;
+                    let line = canonical_json(&value)?;
+                    writeln!(file, "{line}").map_err(|_| TraceError::Io)?;
+                    emitted += 1;
+                }
+                if requested_limit.is_some_and(|limit| emitted >= limit) {
+                    break;
+                }
+                if session.is_finished() {
+                    break;
+                }
             }
-            for stored in &page {
-                let value = stored
-                    .event
-                    .export_value(&store_id, stored.seq, stored.observed_at)?;
-                let line = canonical_json(&value)?;
-                writeln!(file, "{line}").map_err(|_| TraceError::Io)?;
-                emitted += 1;
-            }
-            if requested_limit.is_some_and(|limit| emitted >= limit) {
-                break;
-            }
-            if session.is_finished() {
-                break;
-            }
+            file.flush().map_err(|_| TraceError::Io)?;
+            drop(file);
+            fs::rename(&temp_path, path).map_err(|_| TraceError::Io)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
         }
-        file.flush().map_err(|_| TraceError::Io)?;
+        write_result?;
     } else {
         let mut emitted = 0usize;
         loop {

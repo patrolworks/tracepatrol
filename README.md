@@ -52,6 +52,7 @@ cat events.jsonl | tracepatrol ingest --state-dir state \
   --allow-pair patrolworks:tracepatrol --allow-name my-metric
 
 tracepatrol query --state-dir state --project patrolworks --repository tracepatrol --limit 200
+# tail is a one-shot query like query (no follow); pass --cursor to resume after the last seq
 tracepatrol tail  --state-dir state --kind metric --cursor 0 --limit 200
 tracepatrol export --state-dir state --cursor 0 --limit 200 --output export.jsonl
 tracepatrol prune --state-dir state --older-than-seconds 86400 --dry-run
@@ -97,9 +98,16 @@ JSONL lines carry the client ingress (see `docs/CONTRACT.md` for the complete fi
   `query`, `tail`, `export`, and `doctor` are read-only/`query_only` and do not modify state.
 - SQLite uses WAL, `synchronous=FULL`, finite busy timeout, fixed `application_id`, and
   `schema_history` checksum validation. Strange/corrupt databases, links, symlinks, permission
-  mismatches, and aliased destinations fail closed. WAL budget is fixed at 64 MiB.
+  mismatches, and aliased destinations fail closed. WAL budget is fixed at 64 MiB. Read-only
+  commands on a static DB (no WAL/SHM yet) use `immutable=1` so they create no sidecars; a writer
+  starting in the tiny window between the sidecar check and open is a documented local
+  single-user limitation (no corruption; the next page/open takes a fresh snapshot).
 - Sequence numbers (`seq`) are assigned only by the writer, are monotonic and are never reused
   across empty databases, prune, crashes, or clock regressions.
+- A persisted repository-owner registry binds each `repository` slug to exactly one `project`
+  for the lifetime of the store (a repository may not move between projects across invocations,
+  config/flag changes, or after prune). The writer checks and updates this registry inside the
+  same `IMMEDIATE` ingest transaction and validates the invariant before and after commit.
 - A cursor is the last consumed `seq`; reads return `seq > cursor`. A cursor is valid when
   `cursor >= last_pruned_seq` (`cursor == last_pruned_seq` is valid); `cursor < last_pruned_seq`
   returns `cursor_expired`. Page limits default to 200 and reject values above 1000.
@@ -109,7 +117,9 @@ JSONL lines carry the client ingress (see `docs/CONTRACT.md` for the complete fi
   expires or a store id that changes between pages returns an explicit error.
 - Prune is global and prefix-only by `seq`; filters are supported only by query/tail/export.
   `--dry-run` reports projected `deleted`/`deleted_bytes`/`last_pruned_seq`/`min_available_seq`
-  without effect. Age uses `observed_at`; size uses logical canonical ingress bytes.
+  without effect. Age uses `observed_at`; size uses logical canonical ingress bytes. When
+  multiple criteria are supplied they intersect: prune removes no more than the smallest cutoff
+  allowed by any criterion.
 
 ## Redaction and canonicalization
 
@@ -119,6 +129,16 @@ JSON parsing rejects duplicate keys, non-finite numbers, invalid UTF-8/control c
 trailing data. Decimal strings use the fixed shortest round-trip format (`0.1`, `1`, `1e21`,
 `1e-7`; no trailing zeros or `-0`). The checker scripts in `scripts/ci/` enforce repository
 hygiene, machine-path cleanliness and the pinned dependency policy.
+
+## Known limitations
+
+- Exporting a span after a status merge emits the current merged status. The stored replay hash
+  remains the original ingress hash; round-tripping that exported line into a fresh store keeps
+  the merged status, while importing it into the same store is accepted as same-status replay.
+  The original pre-merge ingress hash cannot be reconstructed from a merged export.
+- Static read-only opens use `immutable=1` when neither WAL nor SHM exists, to guarantee no
+  sidecar creation; a writer opening concurrently in that narrow window can leave the reader on
+  a pre-write snapshot until its next open/page.
 
 ## License
 

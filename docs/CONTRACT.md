@@ -12,7 +12,11 @@ This document summarizes the normative contract implemented by the crate in this
 - **Replay hash:** SHA-256 over canonical JSON of the normalized, redacted ingress value,
   excluding writer fields. Identical replay is a no-op; diverging payload and duplicate
   identities conflict. `--from-export` validates/removes `store` and compares the same canonical
-  ingress.
+  ingress. Limitation: for a span whose status was merged, export contains the current status;
+  the stored original ingress hash cannot be reconstructed from that export. Round-tripping a
+  merged export into a fresh store preserves the merged status, and importing into the same
+  store is accepted as same-status replay; importing the original pre-merge line remains a
+  no-op replay that never regresses status.
 
 ## Event fields
 
@@ -77,8 +81,9 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
 
 - Span dedup identity is `(project, repository, trace_id, span_id)`. One row is kept; identical
   replay is a replay; status-only monotone merge updates the current status without assigning a
-  new `seq`; terminal status never regresses; `unknown -> cancelled` and all other non-monotone
-  transitions conflict. Divergent duration/parent/name/other fields conflict. Replaying the
+  new `seq`; terminal status never regresses; `unknown -> cancelled`, `unset -> unknown` and all
+  other transitions outside `unset/unknown -> ok|error` are conflicts (identical full ingress is
+  still a replay no-op). Divergent duration/parent/name/other fields conflict. Replaying the
   original ingress after a merge is a no-op and never regresses status.
 - Logs/metrics with a stable `id` are idempotent per `(project, repository, id)`; without `id`
   they are at-least-once.
@@ -94,10 +99,22 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   columns. `journal_mode=WAL`, `synchronous=FULL`, finite busy timeout, `journal_size_limit` and
   WAL budget 64 MiB.
 - Read-only commands use `query_only`; static snapshots use `immutable=1` when no WAL/SHM exists
-  so query/tail/export/doctor do not create or modify state files.
+  so query/tail/export/doctor do not create or modify state files. Theoretical local window: a
+  writer creating WAL/SHM between the static existence check and the reader open is not visible
+  to that immutable snapshot (documented limitation; no corruption; a later open/page uses a
+  fresh snapshot). `tail` is a one-shot query like `query`, with cursor pagination and no follow.
+- The `repositories(repository PRIMARY KEY, project)` table persists repository ownership per
+  store and is never pruned. Writer ingest checks/registers `(repository, project)` in the same
+  `IMMEDIATE` transaction (conflict if a repository is already owned by another project), validates
+  the invariant before and after commit, and all open/validate paths fail closed if events mix
+  projects under one repository or lack a matching owner. `allowed_pairs` config/flags also enforce
+  repository uniqueness within each invocation, and the cross-invocation check covers config edits
+  and `--allow-pair` changes.
 - Cursor = last consumed `seq`, reads `seq > cursor`; valid iff `cursor >= last_pruned_seq`
   (`cursor == last_pruned_seq` valid). Expired cursor returns `cursor_expired`.
 - Export sessions fix initial high-water `H`; each page uses a fresh read-only snapshot and a
   30 s page deadline; cursor expiry or store-id mismatch between pages is an explicit error.
-- Prune is global prefix-only by `seq` and supports dry-run, age (observed_at) or logical bytes;
-  `last_pruned_seq` and `min_available_seq` are persisted; sequence numbers are never reused.
+- Prune is global prefix-only by `seq` and supports dry-run, age (observed_at) and logical bytes;
+  when multiple criteria are supplied they intersect (smallest cutoff wins). `last_pruned_seq`
+  and `min_available_seq` are persisted; sequence numbers are never reused. The repository-owner
+  registry is not pruned.

@@ -13,22 +13,17 @@ pub fn current_uid() -> Result<u32, TraceError> {
     if let Some(uid) = UID.get() {
         return Ok(*uid);
     }
-    let mut suffix = [0u8; 8];
-    getrandom::fill(&mut suffix).map_err(|_| TraceError::Io)?;
-    let probe = std::env::temp_dir().join(format!(
-        "tracepatrol-uid-{}-{}",
-        std::process::id(),
-        hex::encode(suffix)
-    ));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .open(&probe)?;
-    let meta = file.metadata()?;
-    drop(file);
-    let _ = fs::remove_file(&probe);
-    let uid = meta.uid();
+    // Derive the expected owner from HOME metadata (or the current directory as a fallback)
+    // instead of creating a writable probe file in TMPDIR.
+    let metadata = std::env::var_os("HOME")
+        .and_then(|home| fs::metadata(home).ok())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| fs::metadata(cwd).ok())
+        })
+        .ok_or(TraceError::Io)?;
+    let uid = metadata.uid();
     let _ = UID.set(uid);
     Ok(uid)
 }

@@ -39,6 +39,10 @@ CREATE TABLE store_meta (
   last_pruned_seq INTEGER NOT NULL CHECK (last_pruned_seq >= 0),
   min_available_seq INTEGER NOT NULL CHECK (min_available_seq >= 1)
 );
+CREATE TABLE repositories (
+  repository TEXT PRIMARY KEY,
+  project TEXT NOT NULL
+);
 CREATE TABLE events (
   seq INTEGER PRIMARY KEY CHECK (seq >= 1),
   project TEXT NOT NULL,
@@ -325,6 +329,7 @@ impl Writer {
         let mut summary = IngestSummary::default();
         let mut inserted_seqs: Vec<u64> = Vec::new();
         for event in events {
+            register_repository(&tx, &event.project, &event.repository)?;
             let ingress_json = event.canonical_ingress_json()?;
             let ingress_hash = sha256_hex(ingress_json.as_bytes());
             let existing_by_span = if event.kind == Kind::Span {
@@ -431,7 +436,9 @@ impl Writer {
             "UPDATE store_meta SET next_seq = ?1, min_available_seq = ?2 WHERE id = 1",
             params![meta.next_seq as i64, meta.min_available_seq as i64],
         )?;
+        validate_repository_invariants(&tx)?;
         tx.commit()?;
+        validate_repository_invariants(&self.conn)?;
         Ok(summary)
     }
 
@@ -872,6 +879,70 @@ fn validate_schema(conn: &Connection) -> Result<(), TraceError> {
         return Err(TraceError::Rejected("unknown database schema"));
     }
     let _ = load_meta(conn)?;
+    validate_repository_invariants(conn)?;
+    Ok(())
+}
+
+fn register_repository(
+    conn: &Connection,
+    project: &str,
+    repository: &str,
+) -> Result<(), TraceError> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT project FROM repositories WHERE repository = ?1",
+            params![repository],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match owner {
+        Some(existing) if existing != project => Err(TraceError::Conflict(
+            "repository belongs to another project",
+        )),
+        Some(_) => Ok(()),
+        None => {
+            let conflicting_event: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE repository = ?1 AND project <> ?2 LIMIT 1",
+                    params![repository, project],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if conflicting_event.is_some() {
+                return Err(TraceError::Conflict(
+                    "repository belongs to another project",
+                ));
+            }
+            conn.execute(
+                "INSERT INTO repositories(repository, project) VALUES (?1, ?2)",
+                params![repository, project],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_repository_invariants(conn: &Connection) -> Result<(), TraceError> {
+    let mixed_event_owner: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM events GROUP BY repository HAVING COUNT(DISTINCT project) > 1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if mixed_event_owner.is_some() {
+        return Err(TraceError::Database);
+    }
+    let orphan_event: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM events e LEFT JOIN repositories r ON r.repository = e.repository AND r.project = e.project WHERE r.repository IS NULL LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if orphan_event.is_some() {
+        return Err(TraceError::Database);
+    }
     Ok(())
 }
 
