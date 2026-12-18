@@ -75,17 +75,25 @@ Create mode-0600 files inside the state directory:
   (optional matching port); any `Origin` is 403; proxy forwarding headers are ignored. Do not put
   an external proxy/TLS in front of the loopback listener in this slice.
 - Flags lower limits below hard defaults (`--max-header-bytes`, `--max-wire-bytes`,
-  `--max-uncompressed-bytes`, `--max-active`, `--max-queued`, `--max-budget-bytes`,
-  `--deadline-ms`, `--max-records`, `--max-attrs`, `--max-string-bytes`, `--max-depth`,
-  `--max-response-bytes`); values above hard defaults fail config validation. Queue/budget limits
-  are enforced before auth/body; 429/503 carry numeric `Retry-After: 1`.
+  `--max-uncompressed-bytes`, `--max-active`, `--max-queued`, `--max-connections`,
+  `--max-budget-bytes`, `--deadline-ms`, `--max-records`, `--max-attrs`, `--max-string-bytes`,
+  `--max-depth`, `--max-response-bytes`); values above hard defaults (or zero) fail config
+  validation. Queue/connection/budget limits are enforced before auth/body; excess/oldest idle
+  connections are bounded/evicted, accept errors back off without exiting, and header/body reads
+  time out with the deadline. 429/503 carry numeric `Retry-After: 1` and use the request media
+  type (protobuf Status for protobuf requests).
 - Status semantics: 200 after commit (empty or `partialSuccess`), 400 invalid/whole-request
   zero-effect, 401 auth, 403 Host/Origin, 413 wire/expanded too large, 415 media/encoding,
   429 queue full, 431 headers too large, 503 budget/busy/full/deadline/server unavailable. Errors
   are sanitized Status in the request media type; never log request bodies, tokens, or raw OTLP.
 - WAL budget stays 64 MiB; writer checkpoint uses `TRUNCATE` when the budget is reached. A stalled
   read snapshot causes bounded 503 writes without WAL growth; once the reader releases, the next
-  request checkpoints and writes resume.
+  request checkpoints and writes resume. Response size is checked before commit; an over-limit
+  response returns 503 with zero effect and never commits first. Storage conflicts in a batch
+  (divergent duplicate span/repository owner) reject the whole request 400 zero-effect by design.
+  Writer persistence uses `spawn_blocking`; graceful SIGTERM drain is not implemented here (SQLite
+  WAL recovery handles abrupt exit). Token bytes/lines are held in `Zeroizing` buffers and raw
+  file reads are zeroized on drop.
 - Optional OTel Collector sidecar (not bundled/downloaded/required) can forward locally to this
   receiver. For a synthetic workflow smoke without global config, use env-style attributes/headers
   `OTEL_RESOURCE_ATTRIBUTES=tracepatrol.project=...,tracepatrol.repository=...` and

@@ -342,9 +342,6 @@ impl Writer {
         let mut inserted_seqs: Vec<u64> = Vec::new();
         let mut touched_repositories: BTreeSet<(String, String)> = BTreeSet::new();
         for event in events {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(TraceError::Timeout);
-            }
             register_repository(&tx, &event.project, &event.repository)?;
             touched_repositories.insert((event.repository.clone(), event.project.clone()));
             let ingress_json = event.canonical_ingress_json()?;

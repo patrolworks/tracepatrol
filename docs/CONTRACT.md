@@ -152,12 +152,18 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   `start_time_unix_nano` (0 absent) and `flags` u32 columns that are also in canonical hash and
   never attributes; histogram/exponential/summary/exemplars are rejected explicitly and counted
   per data point (`rejected_data_points`). Empty valid request -> 200 empty response. If zero
-  records are accepted -> 400 zero. Partial permanent rejections -> 200 `partialSuccess` with
-  official fields `rejected_log_records`/`rejected_spans`/`rejected_data_points` (JSON int64
-  decimal strings; protobuf int64). 200 only after writer commit; deadline expiry before commit
-  rolls back + 503 `Retry-After`; after commit always 200/partial (never zero-effect 4xx/503).
-- **Values/hash:** `asInt` exact i64; `asDouble` finite f64 canonicalized by the same shortest
-  round-trip decimal (`0.1`, `1`, `0`, `9007199254740992`, `1e21`, `1e-7`; exponent < -6 or >=21),
+  records are accepted -> 400 zero. Partial permanent normalization rejections -> 200
+  `partialSuccess` with official fields `rejected_log_records`/`rejected_spans`/
+  `rejected_data_points` (JSON int64 decimal strings; protobuf int64). Storage/writer conflicts
+  inside a batch (divergent duplicate span, repository-owner conflict) reject the ENTIRE request
+  with 400 and zero persistence (transaction rollback), including valid records in that batch;
+  this is intentional batch-invalid semantics. 200 only after writer commit; deadline expiry
+  before commit rolls back + 503 `Retry-After`; after commit always 200/partial (never zero-effect
+  4xx/503). Writer calls run via `spawn_blocking`; graceful SIGTERM drain is not implemented in
+  this slice (WAL recovery on process restart).
+- **Values/hash:** `asInt` exact i64; `asDouble` finite f64 parsed with serde_json
+  `float_roundtrip` (JSON and protobuf identical last-digit round-trip) and canonicalized by the
+  same shortest round-trip decimal (`0.1`, `1`, `0`, `9007199254740992`, `1e21`, `1e-7`; exponent < -6 or >=21),
   producing identical canonical ingress hash for JSON and protobuf; missing/both/type/range/
   NaN/Inf/negative invalid -> permanent point rejection.
 - **Errors:** sanitized `google.rpc.Status` wire shape (`code`, static `message`) in the same
@@ -165,11 +171,15 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   404/405/413/415/429/431/503 mappings; numeric short `Retry-After` on 429/503. No token/body/
   paths/input values in errors or logs.
 - **Limits (hard max, lowered only):** headers 16 KiB (431), wire 4 MiB (413), expanded 16 MiB
-  (413), 8 active + 32 queued pre-auth (429/503), global byte budget 32 MiB reserved before
-  read/inflate/decode (503), deadline 10 s (503 before commit), records/request 2048, attrs/record
-  128, string 4 KiB, AnyValue depth 8, response 1 MiB (400/503); query page default 200/max 1000,
-  tail max 1000. WAL budget 64 MiB with writer TRUNCATE checkpoint: stalled reader -> 503 without
-  unbounded growth; release allows checkpoint/writes to resume.
+  (413), 8 active + 32 queued + 64 bounded connections pre-auth (429/503; excess/oldest idle
+  connections evicted/closed, accept errors back off and never terminate the receiver), header and
+  body read timeout bounded by the deadline, global byte budget 32 MiB reserved before
+  read/inflate/decode (503), deadline 10 s (503 before commit; slow authenticated body closes
+  bounded and releases permit/budget), records/request 2048, attrs/record 128, string 4 KiB,
+  AnyValue depth 8, response 1 MiB checked BEFORE commit (503 zero effect; never 503 after
+  commit); query page default 200/max 1000, tail max 1000. WAL budget 64 MiB with writer TRUNCATE
+  checkpoint: stalled reader -> 503 without unbounded growth; release allows checkpoint/writes to
+  resume. `Limits::validate_lowered` rejects any value above a hard default (and zero).
 - **Vendored proto:** OpenTelemetry proto v1.12.0 commit
   `ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0`; generated Rust versioned, manifest SHA-256,
   Apache-2.0 LICENSE/NOTICE, no build-time protoc/network/prost-build, no bundled Collector/SDK.

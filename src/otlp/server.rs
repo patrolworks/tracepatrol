@@ -1,6 +1,7 @@
 //! Local loopback-only OTLP/HTTP receiver with mandatory local bearer token,
 //! pre-auth queue/budget limits, bounded gzip, JSON/protobuf decoding and trace/1 persistence.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,13 +20,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use prost::Message as ProstMessage;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::AllowConfig;
 use crate::error::TraceError;
@@ -125,7 +126,8 @@ pub fn generate_token(state_dir: &Path, rotate: bool) -> Result<(), TraceError> 
     }
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|_| TraceError::Io)?;
-    let token = hex::encode(random);
+    let token = Zeroizing::new(hex::encode(random));
+    random.zeroize();
     if existed {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|_| TraceError::Io)?;
@@ -157,7 +159,7 @@ pub fn load_token(state_dir: &Path) -> Result<Zeroizing<Vec<u8>>, TraceError> {
     validate_state_dir(state_dir, false)?;
     let path = state_dir.join(TOKEN_FILE);
     validate_managed_file(&path, true)?;
-    let raw = std::fs::read(&path).map_err(|_| TraceError::Io)?;
+    let raw = Zeroizing::new(std::fs::read(&path).map_err(|_| TraceError::Io)?);
     if raw.len() > 4096 {
         return Err(TraceError::InvalidConfig("auth token file too large"));
     }
@@ -257,7 +259,7 @@ struct Inner {
     limits: Limits,
     bind_host: String,
     bind_port: u16,
-    writer: Mutex<Writer>,
+    writer: Arc<Mutex<Writer>>,
     active: Arc<Semaphore>,
     queue: Arc<Semaphore>,
     budget: Arc<Budget>,
@@ -543,7 +545,8 @@ fn error_response(error: HttpError) -> Response<Full<Bytes>> {
     let mut builder = Response::builder()
         .status(error.status)
         .header(CONTENT_TYPE, error.media.as_str())
-        .header(CONTENT_LENGTH, body.len().to_string());
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .header("connection", "close");
     if error.retry_after {
         builder = builder.header(RETRY_AFTER, "1");
     }
@@ -552,29 +555,14 @@ fn error_response(error: HttpError) -> Response<Full<Bytes>> {
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-fn empty_success_response(media: MediaType) -> Response<Full<Bytes>> {
-    let body = match media {
-        MediaType::Json => b"{}".to_vec(),
-        MediaType::Protobuf => Vec::new(),
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, media.as_str())
-        .header(CONTENT_LENGTH, body.len().to_string())
-        .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-}
-
-fn partial_success_response(
-    signal: Signal,
-    rejected: u64,
-    media: MediaType,
-    max_response: usize,
-) -> Result<Response<Full<Bytes>>, HttpError> {
+fn build_success_body(signal: Signal, rejected: u64, media: MediaType) -> Vec<u8> {
     if rejected == 0 {
-        return Ok(empty_success_response(media));
+        return match media {
+            MediaType::Json => b"{}".to_vec(),
+            MediaType::Protobuf => Vec::new(),
+        };
     }
-    let body = match media {
+    match media {
         MediaType::Json => {
             let (key, value) = match signal {
                 Signal::Logs => (
@@ -616,7 +604,16 @@ fn partial_success_response(
             }
             .encode_to_vec(),
         },
-    };
+    }
+}
+
+fn check_success_body(
+    signal: Signal,
+    rejected: u64,
+    media: MediaType,
+    max_response: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let body = build_success_body(signal, rejected, media);
     if body.len() > max_response {
         return Err(HttpError::new(
             media,
@@ -626,12 +623,16 @@ fn partial_success_response(
         )
         .retry());
     }
-    Ok(Response::builder()
+    Ok(body)
+}
+
+fn success_response(media: MediaType, body: Vec<u8>) -> Response<Full<Bytes>> {
+    Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, media.as_str())
         .header(CONTENT_LENGTH, body.len().to_string())
         .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 fn parse_header_pair(
@@ -735,7 +736,7 @@ async fn handle_inner(
     // Queue and active limits are enforced before authentication/body reading.
     let _queue_permit = inner.queue.clone().try_acquire_owned().map_err(|_| {
         HttpError::new(
-            MediaType::Json,
+            media_hint,
             StatusCode::TOO_MANY_REQUESTS,
             8,
             "server queue full",
@@ -749,7 +750,7 @@ async fn handle_inner(
     .await
     .map_err(|_| {
         HttpError::new(
-            MediaType::Json,
+            media_hint,
             StatusCode::SERVICE_UNAVAILABLE,
             14,
             "server busy",
@@ -758,7 +759,7 @@ async fn handle_inner(
     })?
     .map_err(|_| {
         HttpError::new(
-            MediaType::Json,
+            media_hint,
             StatusCode::SERVICE_UNAVAILABLE,
             14,
             "server unavailable",
@@ -825,36 +826,54 @@ async fn handle_inner(
         .retry()
     })?;
 
-    let mut wire = Vec::new();
-    let mut stream = body;
-    while let Some(frame) = stream.frame().await {
-        let frame = frame.map_err(|_| bad_request(media, "invalid request body"))?;
-        if let Ok(data) = frame.into_data() {
-            if wire.len().saturating_add(data.len()) > inner.limits.max_wire_bytes {
-                return Err(HttpError::new(
-                    media,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    8,
-                    "body too large",
-                ));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let body_result = tokio::time::timeout(remaining, async {
+        let mut wire = Vec::new();
+        let mut stream = body;
+        while let Some(frame) = stream.frame().await {
+            let frame = frame.map_err(|_| bad_request(media, "invalid request body"))?;
+            if let Ok(data) = frame.into_data() {
+                if wire.len().saturating_add(data.len()) > inner.limits.max_wire_bytes {
+                    return Err(HttpError::new(
+                        media,
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        8,
+                        "body too large",
+                    ));
+                }
+                if content_length.is_some_and(|length| wire.len() + data.len() > length) {
+                    return Err(bad_request(media, "content length mismatch"));
+                }
+                if wire.len() + data.len() > guard.reserved
+                    && !guard.reserve(wire.len() + data.len() - guard.reserved)
+                {
+                    return Err(HttpError::new(
+                        media,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        14,
+                        "byte budget exhausted",
+                    )
+                    .retry());
+                }
+                wire.extend_from_slice(&data);
             }
-            if content_length.is_some_and(|length| wire.len() + data.len() > length) {
-                return Err(bad_request(media, "content length mismatch"));
-            }
-            if wire.len() + data.len() > guard.reserved
-                && !guard.reserve(wire.len() + data.len() - guard.reserved)
-            {
-                return Err(HttpError::new(
-                    media,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    14,
-                    "byte budget exhausted",
-                )
-                .retry());
-            }
-            wire.extend_from_slice(&data);
         }
-    }
+        Ok::<Vec<u8>, HttpError>(wire)
+    })
+    .await;
+    let wire = match body_result {
+        Err(_) => {
+            return Err(HttpError::new(
+                media,
+                StatusCode::SERVICE_UNAVAILABLE,
+                14,
+                "deadline exceeded",
+            )
+            .retry())
+        }
+        Ok(Err(error)) => return Err(error),
+        Ok(Ok(wire)) => wire,
+    };
     let wire_len = wire.len();
     let payload = match encoding {
         ContentEncoding::Identity => wire,
@@ -895,11 +914,19 @@ async fn handle_inner(
     )
     .map_err(|_| bad_request(media, "invalid identification or record"))?;
     if !batch.had_records {
-        return Ok(empty_success_response(media));
+        let response_body = check_success_body(signal, 0, media, inner.limits.max_response_bytes)?;
+        return Ok(success_response(media, response_body));
     }
     if batch.events.is_empty() {
         return Err(bad_request(media, "all records rejected"));
     }
+    // Response size is decided before commit; after commit we never return a zero-effect error.
+    let response_body = check_success_body(
+        signal,
+        batch.rejected,
+        media,
+        inner.limits.max_response_bytes,
+    )?;
     if Instant::now() >= deadline {
         return Err(HttpError::new(
             media,
@@ -909,22 +936,16 @@ async fn handle_inner(
         )
         .retry());
     }
-    let mut writer = inner.writer.lock().map_err(|_| {
-        HttpError::new(
-            media,
-            StatusCode::SERVICE_UNAVAILABLE,
-            14,
-            "storage unavailable",
-        )
-        .retry()
-    })?;
-    match writer.ingest_batch_with_deadline(&batch.events, Some(deadline)) {
-        Ok(_) => partial_success_response(
-            signal,
-            batch.rejected,
-            media,
-            inner.limits.max_response_bytes,
-        ),
+    let writer = Arc::clone(&inner.writer);
+    let events = batch.events;
+    let storage_result = tokio::task::spawn_blocking(move || {
+        let mut writer = writer.lock().map_err(|_| TraceError::Database)?;
+        writer.ingest_batch_with_deadline(&events, Some(deadline))
+    })
+    .await
+    .unwrap_or(Err(TraceError::Database));
+    match storage_result {
+        Ok(_) => Ok(success_response(media, response_body)),
         Err(TraceError::Timeout)
         | Err(TraceError::StorageBusy)
         | Err(TraceError::StorageFull)
@@ -954,6 +975,8 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<(), Tr
     let writer = Writer::open(&config.state_dir)?;
     let local = listener.local_addr().map_err(|_| TraceError::Io)?;
     let total_inflight = config.limits.max_active + config.limits.max_queued;
+    let max_connections = config.limits.max_connections;
+    let header_timeout = Duration::from_millis(config.limits.deadline_ms);
     let inner = Arc::new(Inner {
         allow: config.allow,
         token: config.token,
@@ -961,7 +984,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<(), Tr
         limits: config.limits,
         bind_host: config.bind_host,
         bind_port: local.port(),
-        writer: Mutex::new(writer),
+        writer: Arc::new(Mutex::new(writer)),
         active: Arc::new(Semaphore::new(config.limits.max_active)),
         queue: Arc::new(Semaphore::new(total_inflight)),
         budget: Arc::new(Budget {
@@ -969,16 +992,39 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<(), Tr
             limit: config.limits.global_budget_bytes,
         }),
     });
+    let mut connections: VecDeque<tokio::task::JoinHandle<()>> = VecDeque::new();
     loop {
-        let (stream, _peer) = listener.accept().await.map_err(|_| TraceError::Io)?;
+        let (stream, _peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+        };
+        while connections
+            .front()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            connections.pop_front();
+        }
+        if connections.len() >= max_connections {
+            if let Some(oldest) = connections.pop_front() {
+                oldest.abort();
+            }
+        }
         let inner = Arc::clone(&inner);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let service = service_fn(move |req: Request<Incoming>| {
                 let inner = Arc::clone(&inner);
                 async move { Ok::<_, Infallible>(handle_request(inner, req).await) }
             });
-            let _ = http1::Builder::new().serve_connection(io, service).await;
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(Some(header_timeout));
+            let _ = builder.serve_connection(io, service).await;
         });
+        connections.push_back(handle);
     }
 }

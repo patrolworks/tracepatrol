@@ -208,13 +208,21 @@ curl -sS -X POST http://127.0.0.1:4318/v1/logs \
   accepted the whole request returns 400 with zero effect. Errors serialize a sanitized Status in
   the same media type; 429/503 include numeric `Retry-After`.
 - **Limits (hard max, configurable only lower via `serve --max-*`):** headers 16 KiB, wire 4 MiB,
-  expanded 16 MiB, 8 active + 32 queued, global byte budget 32 MiB reserved before body
-  read/inflate/decode, deadline 10 s, records/request 2048, attrs/record 128, string 4 KiB,
-  AnyValue depth 8, response 1 MiB; query page default 200/max 1000, tail max 1000.
+  expanded 16 MiB, 8 active + 32 queued + 64 bounded connections, global byte budget 32 MiB
+  reserved before body read/inflate/decode, deadline 10 s (also header/body read timeout),
+  records/request 2048, attrs/record 128, string 4 KiB, AnyValue depth 8, response 1 MiB;
+  query page default 200/max 1000, tail max 1000. Idle/excess connections are evicted/closed
+  bounded; accept errors back off without terminating the receiver.
 - **Deadline/commit:** a request that expires before commit rolls back with 503 + `Retry-After`;
   once commit completes the response is 200/partial success and never a zero-effect 4xx/503.
   Queue/byte-budget/storage pressure fails bounded with 429/503; WAL budget remains 64 MiB and a
-  stalled reader makes writes fail 503 without unbounded WAL growth until released.
+  stalled reader makes writes fail 503 without unbounded WAL growth until released. Response-size
+  limits are checked before commit, so an over-limit response never commits then returns 503.
+  Storage/writer conflicts inside an OTLP batch (for example a divergent duplicate span or a
+  repository-owner conflict) reject the entire request with 400 and zero persistence, including
+  otherwise valid records in that batch; per-record normalization failures are partialSuccess.
+  Persistence runs on a blocking worker (`spawn_blocking`); SIGTERM/graceful drain is not
+  implemented in this slice (process exit relies on SQLite WAL recovery).
 - **Optional sidecar:** an OpenTelemetry Collector may be run separately and pointed at this
   receiver as a local alternative; it is not bundled, downloaded, or required. Real emitter
   configurations for Claude/Codex/Grok/OpenCode/Agy are R6.2 (outside this PR).

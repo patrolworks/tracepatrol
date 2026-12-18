@@ -25,7 +25,7 @@ for p in meta["packages"]:
 pins = {
     "rusqlite": ("0.44.0", {"bundled"}),
     "serde": ("1.0.228", {"derive"}),
-    "serde_json": ("1.0.150", set()),
+    "serde_json": ("1.0.150", {"float_roundtrip"}),
     "thiserror": ("2.0.21", set()),
     "sha2": ("0.10.9", set()),
     "hex": ("0.4.3", set()),

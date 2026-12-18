@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -99,7 +99,40 @@ pub fn run_bin_env(args: &[&str], stdin: &[u8], envs: &[(&str, &str)]) -> Output
             "write stdin: {error}"
         );
     }
-    child.wait_with_output().expect("wait tracepatrol")
+    drop(child.stdin.take());
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut data);
+        data
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_end(&mut data);
+        data
+    });
+    // Never wedge the suite on a hanging CLI subprocess: bounded wait, then kill/reap it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().expect("poll tracepatrol") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                break child.wait().expect("reap tracepatrol");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 pub fn run_ok(args: &[&str], stdin: &[u8]) -> String {

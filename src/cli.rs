@@ -38,7 +38,7 @@ USAGE:
       [--allow-pair P:R]... [--allow-session ID]... [--allow-terminal ID]... \\
       [--allow-name NAME]... [--default-project P --default-repository R] \\
       [--max-header-bytes N] [--max-wire-bytes N] [--max-uncompressed-bytes N] \\
-      [--max-active N] [--max-queued N] [--max-budget-bytes N] [--deadline-ms N] \\
+      [--max-active N] [--max-queued N] [--max-connections N] [--max-budget-bytes N] [--deadline-ms N] \\
       [--max-records N] [--max-attrs N] [--max-string-bytes N] [--max-depth N] \\
       [--max-response-bytes N]
   tracepatrol --version | --help
@@ -680,6 +680,10 @@ fn cmd_serve(args: Vec<String>) -> Result<(), TraceError> {
             "--max-queued" => {
                 limits.max_queued = parse_limit_usize(parser.value("--max-queued")?, "max_queued")?
             }
+            "--max-connections" => {
+                limits.max_connections =
+                    parse_limit_usize(parser.value("--max-connections")?, "max_connections")?
+            }
             "--max-budget-bytes" => {
                 limits.global_budget_bytes =
                     parse_limit_usize(parser.value("--max-budget-bytes")?, "max_budget_bytes")?
@@ -739,6 +743,8 @@ fn cmd_serve(args: Vec<String>) -> Result<(), TraceError> {
         bind_host,
     );
     config.validate()?;
+    let preflight = crate::store::Writer::open(&config.state_dir)?;
+    drop(preflight);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

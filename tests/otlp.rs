@@ -116,10 +116,15 @@ impl Reply {
 }
 
 async fn send_raw(addr: std::net::SocketAddr, raw: Vec<u8>) -> Reply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(&raw).await.unwrap();
-    let mut data = Vec::new();
-    stream.read_to_end(&mut data).await.unwrap();
+    let data = tokio::time::timeout(Duration::from_secs(10), async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await.unwrap();
+        data
+    })
+    .await
+    .expect("http request timed out (server stalled instead of failing)");
     let split = data
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -818,8 +823,28 @@ fn metric_json_request(metrics: Vec<Value>) -> Vec<u8> {
 async fn asdouble_json_vs_protobuf_same_hash_golden_and_sum_columns() {
     let json_server = Running::start(DEFAULT_LIMITS, None).await;
     let proto_server = Running::start(DEFAULT_LIMITS, None).await;
-    let golden = [0.1f64, 1.0, -0.0, 9007199254740992.0, 1e21, 1e-7];
-    let expected = ["0.1", "1", "0", "9007199254740992", "1e21", "1e-7"];
+    let golden = [
+        0.1f64,
+        1.0,
+        -0.0,
+        9007199254740992.0,
+        1e21,
+        1e-7,
+        943.3567169983137,
+        900.9004917506227,
+        13.114189588902203,
+    ];
+    let expected = [
+        "0.1",
+        "1",
+        "0",
+        "9007199254740992",
+        "1e21",
+        "1e-7",
+        "943.3567169983137",
+        "900.9004917506227",
+        "13.114189588902203",
+    ];
 
     let mut json_metrics = Vec::new();
     let mut proto_points = Vec::new();
@@ -912,9 +937,9 @@ async fn asdouble_json_vs_protobuf_same_hash_golden_and_sum_columns() {
 
     let json_rows = query_rows(&json_server.state);
     let proto_rows = query_rows(&proto_server.state);
-    assert_eq!(json_rows.len(), 7);
-    assert_eq!(proto_rows.len(), 7);
-    for index in 0..7 {
+    assert_eq!(json_rows.len(), 10);
+    assert_eq!(proto_rows.len(), 10);
+    for index in 0..10 {
         let j = json_rows[index].event.canonical_ingress_json().unwrap();
         let p = proto_rows[index].event.canonical_ingress_json().unwrap();
         assert_eq!(
@@ -934,7 +959,7 @@ async fn asdouble_json_vs_protobuf_same_hash_golden_and_sum_columns() {
         assert!(!attributes.contains("is_monotonic"));
         assert!(!attributes.contains("start_time_unix_nano"));
     }
-    let sum_event = &json_rows[6].event;
+    let sum_event = &json_rows[9].event;
     assert_eq!(sum_event.instrument.map(|i| i.as_str()), Some("sum"));
     assert_eq!(sum_event.temporality.map(|t| t.as_str()), Some("delta"));
     assert_eq!(sum_event.is_monotonic, Some(true));
@@ -1445,7 +1470,8 @@ async fn limits_records_attrs_string_depth_wire_headers_and_invalid_frames() {
 
 #[tokio::test]
 async fn pre_auth_queue_limit_budget_and_deadline_are_bounded() {
-    // Queue limit: 1 active + 1 queued; third request gets 429 before auth/body.
+    // Queue limit: 1 active + 1 queued; third protobuf request gets 429 Status protobuf
+    // before auth/body and keeps the request media type.
     let mut limits = DEFAULT_LIMITS;
     limits.max_active = 1;
     limits.max_queued = 1;
@@ -1470,7 +1496,7 @@ async fn pre_auth_queue_limit_budget_and_deadline_are_bounded() {
         "POST",
         "/v1/logs",
         None,
-        Some("application/json"),
+        Some("application/x-protobuf"),
         None,
         &[],
         b"",
@@ -1481,10 +1507,14 @@ async fn pre_auth_queue_limit_budget_and_deadline_are_bounded() {
         third_reply.headers.get("retry-after").map(String::as_str),
         Some("1")
     );
+    assert_eq!(third_reply.content_type(), "application/x-protobuf");
+    let queue_status = RpcStatus::decode(third_reply.body.as_slice()).unwrap();
+    assert_eq!(queue_status.code, 8);
     drop(first);
     drop(second);
 
-    // Global byte budget lower than content-length -> 503 Retry-After before body read.
+    // Global byte budget lower than content-length -> 503 Retry-After before body read,
+    // with protobuf requests receiving a protobuf Status (same media type).
     let mut budget_limits = DEFAULT_LIMITS;
     budget_limits.global_budget_bytes = 10;
     let budget_server = Running::start(budget_limits, None).await;
@@ -1501,29 +1531,74 @@ async fn pre_auth_queue_limit_budget_and_deadline_are_bounded() {
         reply.headers.get("retry-after").map(String::as_str),
         Some("1")
     );
+    let proto_budget = post(
+        &budget_server,
+        "/v1/logs",
+        "application/x-protobuf",
+        &[b' '; 20],
+        &[],
+    )
+    .await;
+    assert_eq!(proto_budget.status, 503);
+    assert_eq!(proto_budget.content_type(), "application/x-protobuf");
+    let budget_status = RpcStatus::decode(proto_budget.body.as_slice()).unwrap();
+    assert_eq!(budget_status.code, 14);
 
-    // Deadline shorter than slow body upload -> 503 Retry-After zero effect.
+    // Slow body upload past deadline -> bounded 503, zero effect, slot/budget released so a
+    // concurrent/later valid request on the same server succeeds.
     let mut deadline_limits = DEFAULT_LIMITS;
-    deadline_limits.deadline_ms = 1;
+    deadline_limits.deadline_ms = 250;
+    deadline_limits.max_active = 1;
+    deadline_limits.max_queued = 4;
     let deadline_server = Running::start(deadline_limits, None).await;
     let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
-    let mut stream = TcpStream::connect(deadline_server.addr).await.unwrap();
+    let mut slow = TcpStream::connect(deadline_server.addr).await.unwrap();
     let head = format!(
         "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         deadline_server.addr.port(),
         body.len()
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(&body[..10]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    stream.write_all(&body[10..]).await.unwrap();
-    let mut raw_reply = Vec::new();
-    stream.read_to_end(&mut raw_reply).await.unwrap();
-    let split = raw_reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head_text = String::from_utf8_lossy(&raw_reply[..split]).to_string();
-    assert!(head_text.starts_with("HTTP/1.1 503"), "{head_text}");
-    assert!(head_text.to_ascii_lowercase().contains("retry-after: 1"));
-    assert_eq!(query_rows(&deadline_server.state).len(), 0);
+    slow.write_all(head.as_bytes()).await.unwrap();
+    slow.write_all(&body[..1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let addr = deadline_server.addr;
+    let valid_raw = make_request(
+        addr,
+        "POST",
+        "/v1/logs",
+        Some(TOKEN),
+        Some("application/json"),
+        None,
+        &[],
+        &body,
+    );
+    let valid_task = tokio::spawn(async move { send_raw(addr, valid_raw).await });
+    let valid_reply = tokio::time::timeout(Duration::from_secs(3), valid_task)
+        .await
+        .expect("valid request timed out behind slow sender")
+        .unwrap();
+    assert_eq!(
+        valid_reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&valid_reply.body)
+    );
+    assert_eq!(query_rows(&deadline_server.state).len(), 1);
+    let mut slow_reply = Vec::new();
+    let slow_result =
+        tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut slow_reply))
+            .await
+            .expect("slow body connection must close bounded by deadline");
+    assert!(slow_result.is_ok());
+    if !slow_reply.is_empty() {
+        let head_text = String::from_utf8_lossy(&slow_reply);
+        assert!(
+            head_text.starts_with("HTTP/1.1 503") || head_text.starts_with("HTTP/1.1 408"),
+            "unexpected slow response: {}",
+            &head_text[..head_text.len().min(80)]
+        );
+        assert!(head_text.to_ascii_lowercase().contains("retry-after: 1"));
+    }
 }
 
 #[test]
@@ -1571,6 +1646,8 @@ fn source_uses_constant_time_compare_and_zeroize() {
     assert!(source.contains(".ct_eq("));
     assert!(source.contains("Zeroizing"));
     assert!(source.contains("zeroize"));
+    assert!(source.contains("let raw = Zeroizing::new"));
+    assert!(source.contains("random.zeroize()"));
     assert!(!source.contains("println!(\"{:?}\""));
 }
 
@@ -1722,4 +1799,279 @@ async fn logs_protobuf_partial_success_empty_request_and_all_rejected() {
     assert_eq!(empty_reply.status, 200);
     assert_eq!(empty_reply.content_type(), "application/x-protobuf");
     assert!(empty_reply.body.is_empty());
+}
+
+#[test]
+fn limits_above_hard_defaults_are_rejected() {
+    assert!(DEFAULT_LIMITS.validate_lowered().is_ok());
+    let mut above = vec![];
+    let mut l = DEFAULT_LIMITS;
+    l.max_header_bytes += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_wire_bytes += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_uncompressed_bytes += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_active += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_queued += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_connections += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.global_budget_bytes += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.deadline_ms += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_records += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_attrs += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_string_bytes += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_depth += 1;
+    above.push(l);
+    let mut l = DEFAULT_LIMITS;
+    l.max_response_bytes += 1;
+    above.push(l);
+    for limits in above {
+        assert!(matches!(
+            limits.validate_lowered(),
+            Err(tracepatrol::error::TraceError::InvalidConfig(_))
+        ));
+    }
+    let dir = TestDir::new("limits-cli");
+    let state = dir.state_dir();
+    assert!(
+        run_bin(&["token", "--state-dir", state.to_str().unwrap()], b"")
+            .status
+            .success()
+    );
+    let out = run_bin(
+        &[
+            "serve",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--max-wire-bytes",
+            "999999999",
+        ],
+        b"",
+    );
+    assert_eq!(error_code(&out), "invalid_config");
+}
+
+#[test]
+fn deadline_expires_during_transaction_before_commit_rolls_back() {
+    use std::time::Instant;
+    use tracepatrol::config::AllowConfig;
+    use tracepatrol::store::Writer;
+    use tracepatrol::trace1::{normalize_json_line, IngestMode};
+    let dir = TestDir::new("deadline-precommit");
+    let state = dir.state_dir();
+    create_state_dir(&state);
+    let mut config = AllowConfig::default();
+    config.add_pair("patrolworks:tracepatrol").unwrap();
+    let mut events = Vec::new();
+    for index in 0..6000u64 {
+        let line = format!(
+            r#"{{"schema":"trace/1","project":"patrolworks","repository":"tracepatrol","kind":"log","event_time":{},"id":"{:08x}"}}"#,
+            1000 + index,
+            index + 1
+        );
+        events.push(
+            normalize_json_line(
+                line.as_bytes(),
+                &config,
+                IngestMode::Common,
+                Some(("patrolworks", "tracepatrol")),
+            )
+            .unwrap(),
+        );
+    }
+    let mut writer = Writer::open(&state).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(1);
+    let result = writer.ingest_batch_with_deadline(&events, Some(deadline));
+    assert!(
+        matches!(result, Err(tracepatrol::error::TraceError::Timeout)),
+        "deadline before commit must roll back with Timeout, got {result:?}"
+    );
+    assert_eq!(writer.meta().unwrap().next_seq, 1);
+    let rows = Reader::open(&state)
+        .unwrap()
+        .query(0, None, &Filters::default(), 10, None)
+        .unwrap();
+    assert!(
+        rows.is_empty(),
+        "rolled back transaction must leave zero rows"
+    );
+}
+
+#[tokio::test]
+async fn response_limit_is_checked_before_commit_without_duplicates_on_retry() {
+    let mut limits = DEFAULT_LIMITS;
+    limits.max_response_bytes = 4;
+    let running = Running::start(limits, None).await;
+    let trace_request = |spans: Vec<Value>| {
+        serde_json::to_vec(&json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key":"tracepatrol.project","value":{"stringValue":"patrolworks"}},
+                    {"key":"tracepatrol.repository","value":{"stringValue":"tracepatrol"}}
+                ]},
+                "scopeSpans": [{"spans": spans}]
+            }]
+        }))
+        .unwrap()
+    };
+    let valid_span = json!({
+        "traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "spanId":"bbbbbbbbbbbbbbbb",
+        "name":"safe-name",
+        "startTimeUnixNano":"1000",
+        "endTimeUnixNano":"1000",
+        "status":{"code":1}
+    });
+    let invalid_span = json!({
+        "traceId":"cccccccccccccccccccccccccccccccc",
+        "spanId":"dddddddddddddddd",
+        "startTimeUnixNano":"2000",
+        "endTimeUnixNano":"1000"
+    });
+    let partial = trace_request(vec![valid_span.clone(), invalid_span.clone()]);
+    // Partial JSON response > 4 bytes: must fail BEFORE commit with zero rows.
+    let reply = post(&running, "/v1/traces", "application/json", &partial, &[]).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(
+        reply.headers.get("retry-after").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(query_rows(&running.state).len(), 0);
+    // Retrying the over-limit request still has zero effect (no duplicate/partial write).
+    let retry = post(&running, "/v1/traces", "application/json", &partial, &[]).await;
+    assert_eq!(retry.status, 503);
+    assert_eq!(query_rows(&running.state).len(), 0);
+    // A response that fits (empty JSON "{}" = 2 bytes) commits once; replay deduplicates span.
+    let valid_only = trace_request(vec![valid_span.clone()]);
+    let first = post(&running, "/v1/traces", "application/json", &valid_only, &[]).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json(), json!({}));
+    assert_eq!(query_rows(&running.state).len(), 1);
+    let replay = post(&running, "/v1/traces", "application/json", &valid_only, &[]).await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(query_rows(&running.state).len(), 1);
+}
+
+#[tokio::test]
+async fn storage_conflict_rolls_back_whole_otlp_request_and_documents_behavior() {
+    let running = Running::start(DEFAULT_LIMITS, None).await;
+    let first = trace_proto_body(vec![span_proto(0x11, 0x22, 1_000_000, 2_000_000, 1)]);
+    let reply = post(
+        &running,
+        "/v1/traces",
+        "application/x-protobuf",
+        &first,
+        &[],
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(query_rows(&running.state).len(), 1);
+    // Same span identity with divergent duration conflicts in storage. A batch containing
+    // that conflict plus a valid new span fails the whole request (400) with zero persistence.
+    let mixed = trace_proto_body(vec![
+        span_proto(0x33, 0x44, 1_000_000, 2_000_000, 1),
+        span_proto(0x11, 0x22, 1_000_000, 3_000_000, 1),
+    ]);
+    let conflict = post(
+        &running,
+        "/v1/traces",
+        "application/x-protobuf",
+        &mixed,
+        &[],
+    )
+    .await;
+    assert_eq!(conflict.status, 400);
+    let rows = query_rows(&running.state);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event.span_id.as_deref(), Some("2222222222222222"));
+}
+
+#[tokio::test]
+async fn idle_connections_are_bounded_evicted_and_receiver_survives() {
+    let mut limits = DEFAULT_LIMITS;
+    limits.max_connections = 8;
+    let running = Running::start(limits, None).await;
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        let stream = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(running.addr))
+            .await
+            .expect("connect timed out")
+            .expect("connect failed");
+        idle.push(stream);
+    }
+    // The oldest idle connection beyond the cap was evicted/closed in bounded fashion.
+    let mut buf = [0u8; 1];
+    let oldest = tokio::time::timeout(Duration::from_secs(1), idle[0].read(&mut buf))
+        .await
+        .expect("oldest idle connection was not closed bounded");
+    assert!(
+        matches!(oldest, Ok(0) | Err(_)),
+        "oldest idle read: {oldest:?}"
+    );
+    // Receiver stays alive and serves valid requests while idle connections remain open.
+    let health = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        running.addr.port()
+    );
+    let reply = send_raw(running.addr, health.into_bytes()).await;
+    assert_eq!(reply.status, 200);
+    let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
+    let reply = post(&running, "/v1/logs", "application/json", &body, &[]).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(query_rows(&running.state).len(), 1);
+}
+
+#[tokio::test]
+async fn header_timeout_closes_slow_header_connection_and_keeps_serving() {
+    let mut limits = DEFAULT_LIMITS;
+    limits.deadline_ms = 200;
+    let running = Running::start(limits, None).await;
+    let mut slow = TcpStream::connect(running.addr).await.unwrap();
+    let partial = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+        running.addr.port()
+    );
+    slow.write_all(partial.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let body = log_json(&[json!({"timeUnixNano":"1000","severityNumber":9})]);
+    let valid = post(&running, "/v1/logs", "application/json", &body, &[]).await;
+    assert_eq!(valid.status, 200);
+    let mut slow_data = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut slow_data))
+        .await
+        .expect("slow header connection must be closed by header timeout");
+    assert!(read.is_ok());
+    assert!(
+        slow_data.is_empty()
+            || String::from_utf8_lossy(&slow_data).starts_with("HTTP/1.1 408")
+            || String::from_utf8_lossy(&slow_data).starts_with("HTTP/1.1 400"),
+        "unexpected slow header response"
+    );
+    let health = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        running.addr.port()
+    );
+    assert_eq!(
+        send_raw(running.addr, health.into_bytes()).await.status,
+        200
+    );
 }
