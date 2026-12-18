@@ -31,7 +31,7 @@ fi
 if [ -L "$file" ] || [ ! -f "$file" ]; then
     reject
 fi
-mode="$(stat -f '%Lp' "$file" 2>/dev/null || stat -c '%a' "$file" 2>/dev/null || true)"
+mode="$(stat -c '%a' "$file" 2>/dev/null || stat -f '%Lp' "$file" 2>/dev/null || true)"
 if [ "$mode" != "600" ]; then
     reject
 fi
