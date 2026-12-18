@@ -266,7 +266,9 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   token). Run propagation precedence: valid `--run-id` > valid inherited `TRACEPATROL_RUN_ID` >
   CSPRNG 16B/32hex; nested wrappers and event-only flows keep one run_id; invalid sources fall
   through. Duplicate harness/profile flags are rejected. Wrappers forward SIGTERM/SIGINT/SIGHUP
-  to the child, wait and emit `outcome=error`; child exit code is preserved. Experimental Claude
+  to the child, wait and emit `outcome=error`; child exit code is preserved, SIGINT is re-raised
+  for rc -2 after the end event, and a base Perl exec shim restores default INT/QUIT dispositions
+  in the async child (no new Rust dependency). Experimental Claude
   headers helper reads 0600 token directly (symlink/loose rejected; token charset `[A-Za-z0-9_-]`),
   same-UID limit declared; native real OTLP is N/A unless validated in a later PM-approved pilot.
   Templates keep content/PII flags off and HTTP loopback per-signal exporters; Grok native block

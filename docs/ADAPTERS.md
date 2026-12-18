@@ -46,7 +46,10 @@ off, propagates public `TRACEPATROL_RUN_ID` to the child and preserves the child
 keeps nested wrappers/event-only flows on one run (never use raw harness `session_id`). Harness
 wrappers pin `--harness`/`--profile`; duplicate caller overrides are rejected as usage errors.
 On SIGTERM/SIGINT/SIGHUP the wrapper forwards the signal to the running child, waits for it and
-emits completion `outcome=error` (no orphan child). Telemetry failures/timeouts/skips never alter
+emits completion `outcome=error` (no orphan child); the child runs through a small base-system
+Perl exec shim that restores default SIGINT/SIGQUIT/TERM/HUP dispositions (non-interactive bash
+otherwise marks async children SIG_IGN for INT/QUIT), and on SIGINT the wrapper re-raises SIGINT
+to itself after emitting the end event so Ctrl-C preserves rc -2. Telemetry failures/timeouts/skips never alter
 the caller exit code. Wrapper clears OTEL OTLP proxy override variables; it intentionally does
 not clear ordinary `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` inherited by the harness (traffic of the
 harness itself; token is never given to the child).

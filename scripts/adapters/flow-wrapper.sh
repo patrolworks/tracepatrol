@@ -126,8 +126,10 @@ case "$profile" in
 esac
 
 child_pid=""
+received_signal=""
 forward_signal() {
     local signal_name="$1"
+    received_signal="$signal_name"
     if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
         kill -s "$signal_name" "$child_pid" 2>/dev/null || true
     fi
@@ -136,7 +138,13 @@ trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 trap 'forward_signal HUP' HUP
 
-env "${clean_env[@]}" "${command[@]}" <&0 &
+# Non-interactive bash puts asynchronous children in SIG_IGN for INT/QUIT.
+# Restore default dispositions in the child before exec (Perl is base OS tooling,
+# no new Rust dependencies); then the wrapper trap can forward TERM/INT/HUP, wait,
+# emit error end and re-raise INT for rc -2.
+command -v perl >/dev/null 2>&1 || usage
+env_shim=(perl -e 'for my $s (qw(INT QUIT TERM HUP)) { $SIG{$s} = "DEFAULT"; } exec @ARGV or exit 127;' --)
+env "${clean_env[@]}" "${env_shim[@]}" "${command[@]}" <&0 &
 child_pid=$!
 child_status=0
 while true; do
@@ -152,5 +160,10 @@ if [ "$child_status" -eq 0 ]; then
     emit_flow "ok"
 else
     emit_flow "error"
+fi
+if [ "$received_signal" = "INT" ]; then
+    trap - INT QUIT TERM HUP
+    kill -s INT "$$" 2>/dev/null || true
+    exit 130
 fi
 exit "$child_status"

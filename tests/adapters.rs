@@ -934,3 +934,135 @@ async fn wrapper_forwards_sigterm_waits_child_and_emits_error_end() {
     assert!(run_a.is_some());
     assert_eq!(run_a, run_b);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrapper_sigint_to_process_group_kills_child_and_reraises_sigint() {
+    use std::os::unix::process::ExitStatusExt;
+    let server = start_server().await;
+    let url = format!("http://127.0.0.1:{}/v1/trace", server.addr.port());
+    let state = server.state.to_string_lossy().to_string();
+    let dir = TestDir::new("wrapper-sigint");
+    let child_script = dir.path.join("child.sh");
+    let pid_file = dir.path.join("child.pid");
+    write_0600(
+        &child_script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 31\n",
+            pid_file.display()
+        )
+        .as_bytes(),
+    );
+    let result = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let state = state.clone();
+        let child_script = child_script.to_string_lossy().to_string();
+        let pid_file = pid_file.to_string_lossy().to_string();
+        move || {
+            // Start wrapper in a new session/process group so SIGINT hits wrapper + child (Ctrl-C).
+            let mut command = Command::new("python3");
+            command
+                .args([
+                    "-c",
+                    "import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
+                    &script("hc-flow.sh"),
+                    "--state-dir",
+                    &state,
+                    "--url",
+                    &url,
+                    "--project",
+                    "patrolworks",
+                    "--repository",
+                    "tracepatrol",
+                    "--allow-pair",
+                    "patrolworks:tracepatrol",
+                    "--step",
+                    "test",
+                    "--",
+                    "sh",
+                    &child_script,
+                ])
+                .env("TRACEPATROL_BIN", env!("CARGO_BIN_EXE_tracepatrol"))
+                .env_remove("TRACEPATROL_RUN_ID")
+                .env_remove("TRACEPATROL_TOKEN")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut wrapper = command.spawn().expect("spawn wrapper");
+            let wrapper_pid = wrapper.id();
+            let mut child_pid = None;
+            for _ in 0..100 {
+                if let Ok(text) = fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        child_pid = Some(pid);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let child_pid = child_pid.expect("child did not start");
+            let _ = Command::new("kill")
+                .args(["-INT", &format!("-{wrapper_pid}")])
+                .stderr(std::process::Stdio::null())
+                .status();
+            let mut wrapper_status = None;
+            for _ in 0..150 {
+                if let Ok(Some(status)) = wrapper.try_wait() {
+                    wrapper_status = Some(status);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let timed_out = wrapper_status.is_none();
+            if timed_out {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{wrapper_pid}")])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = wrapper.kill();
+                wrapper_status = wrapper.wait().ok();
+            }
+            let child_alive = Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if child_alive {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &child_pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            (wrapper_status, child_alive, timed_out)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !result.2,
+        "wrapper hung instead of exiting quickly after SIGINT"
+    );
+    assert!(!result.1, "wrapper left orphan child after SIGINT");
+    let wrapper_status = result.0.expect("wrapper status");
+    assert_eq!(
+        wrapper_status.signal(),
+        Some(2),
+        "wrapper should terminate by SIGINT (rc -2), got {:?}",
+        wrapper_status
+    );
+    let events = rows(&server.state);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event.outcome.map(|o| o.as_str()), Some("unknown"));
+    assert_eq!(events[1].event.outcome.map(|o| o.as_str()), Some("error"));
+    let run_a = events[0]
+        .event
+        .attributes
+        .get("tracepatrol.run_id")
+        .and_then(Value::as_str);
+    let run_b = events[1]
+        .event
+        .attributes
+        .get("tracepatrol.run_id")
+        .and_then(Value::as_str);
+    assert!(run_a.is_some());
+    assert_eq!(run_a, run_b);
+}

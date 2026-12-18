@@ -21,6 +21,8 @@ for line in flow.splitlines():
             fail("flow-wrapper must only clear -u TRACEPATROL_TOKEN")
 if "emit" not in flow:
     fail("flow-wrapper must use tracepatrol emit")
+if "$SIG{$s} = \"DEFAULT\"" not in flow or "perl -e" not in flow:
+    fail("flow-wrapper must restore default SIGINT/SIGQUIT in child via perl shim")
 for required in [
     "-u OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_LOG_USER_PROMPTS=0",

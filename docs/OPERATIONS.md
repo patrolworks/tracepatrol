@@ -145,7 +145,8 @@ Wrappers in `scripts/adapters/` are local opt-in thin flow emitters via `tracepa
 (token read only by emit; no proxy/global config/credential copies). Run propagation:
 `--run-id` valid > inherited `TRACEPATROL_RUN_ID` valid > CSPRNG 32hex; nested wrappers keep the
 same run_id. Wrappers reject repeated harness/profile overrides, preserve child exit codes,
-forward SIGTERM/SIGINT/SIGHUP to the child and wait/emit `outcome=error`. They clear OTLP headers/
+forward SIGTERM/SIGINT/SIGHUP to the child and wait/emit `outcome=error`; SIGINT is re-raised
+for rc -2 and a base Perl shim restores default INT/QUIT in the child. They clear OTLP headers/
 endpoints/protocols/exporters/proxy overrides and force content flags off; ordinary `HTTP_PROXY`/
 `HTTPS_PROXY`/`NO_PROXY` pass through for harness traffic (never affect the token). Experimental
 Claude helper reads 0600 `auth.token`, rejects symlink/loose mode and non-`[A-Za-z0-9_-]` token
