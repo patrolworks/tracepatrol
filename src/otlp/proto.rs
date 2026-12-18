@@ -87,13 +87,16 @@ pub fn decode_logs(bytes: &[u8], limits: &Limits) -> Result<LogsRequest, Normali
         };
         let mut scopes = Vec::with_capacity(resource_logs.scope_logs.len());
         for scope_logs in resource_logs.scope_logs {
+            let mut profile_key = false;
             if let Some(scope) = scope_logs.scope {
                 if scope.name.len() > limits.max_string_bytes
                     || scope.version.len() > limits.max_string_bytes
                 {
                     return Err(NormalizeError);
                 }
-                let _ = convert_attrs(&scope.attributes, limits)?;
+                profile_key = convert_attrs(&scope.attributes, limits)?
+                    .iter()
+                    .any(|attr| crate::profile::is_exclusive_key(&attr.key));
             }
             let mut records = Vec::with_capacity(scope_logs.log_records.len());
             for record in scope_logs.log_records {
@@ -113,7 +116,10 @@ pub fn decode_logs(bytes: &[u8], limits: &Limits) -> Result<LogsRequest, Normali
                     span_id: opt_bytes(&record.span_id),
                 }));
             }
-            scopes.push(LogsScope { records });
+            scopes.push(LogsScope {
+                records,
+                profile_key,
+            });
         }
         resources.push(LogsResource { resource, scopes });
     }
@@ -132,13 +138,16 @@ pub fn decode_traces(bytes: &[u8], limits: &Limits) -> Result<TracesRequest, Nor
         };
         let mut scopes = Vec::with_capacity(resource_spans.scope_spans.len());
         for scope_spans in resource_spans.scope_spans {
+            let mut profile_key = false;
             if let Some(scope) = scope_spans.scope {
                 if scope.name.len() > limits.max_string_bytes
                     || scope.version.len() > limits.max_string_bytes
                 {
                     return Err(NormalizeError);
                 }
-                let _ = convert_attrs(&scope.attributes, limits)?;
+                profile_key = convert_attrs(&scope.attributes, limits)?
+                    .iter()
+                    .any(|attr| crate::profile::is_exclusive_key(&attr.key));
             }
             let mut spans = Vec::with_capacity(scope_spans.spans.len());
             for span in scope_spans.spans {
@@ -166,7 +175,7 @@ pub fn decode_traces(bytes: &[u8], limits: &Limits) -> Result<TracesRequest, Nor
                     links,
                 }));
             }
-            scopes.push(TracesScope { spans });
+            scopes.push(TracesScope { spans, profile_key });
         }
         resources.push(TracesResource { resource, scopes });
     }
@@ -212,13 +221,16 @@ pub fn decode_metrics(bytes: &[u8], limits: &Limits) -> Result<MetricsRequest, N
         };
         let mut scopes = Vec::with_capacity(resource_metrics.scope_metrics.len());
         for scope_metrics in resource_metrics.scope_metrics {
+            let mut profile_key = false;
             if let Some(scope) = scope_metrics.scope {
                 if scope.name.len() > limits.max_string_bytes
                     || scope.version.len() > limits.max_string_bytes
                 {
                     return Err(NormalizeError);
                 }
-                let _ = convert_attrs(&scope.attributes, limits)?;
+                profile_key = convert_attrs(&scope.attributes, limits)?
+                    .iter()
+                    .any(|attr| crate::profile::is_exclusive_key(&attr.key));
             }
             let mut metrics = Vec::with_capacity(scope_metrics.metrics.len());
             for metric in scope_metrics.metrics {
@@ -275,7 +287,10 @@ pub fn decode_metrics(bytes: &[u8], limits: &Limits) -> Result<MetricsRequest, N
                     data,
                 });
             }
-            scopes.push(MetricsScope { metrics });
+            scopes.push(MetricsScope {
+                metrics,
+                profile_key,
+            });
         }
         resources.push(MetricsResource { resource, scopes });
     }

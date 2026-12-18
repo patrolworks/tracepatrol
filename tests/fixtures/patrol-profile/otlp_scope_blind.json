@@ -1,0 +1,68 @@
+{
+ "resourceLogs": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "tracepatrol.project",
+      "value": {
+       "stringValue": "patrolworks"
+      }
+     },
+     {
+      "key": "tracepatrol.repository",
+      "value": {
+       "stringValue": "tracepatrol"
+      }
+     }
+    ]
+   },
+   "scopeLogs": [
+    {
+     "scope": {
+      "name": "synthetic",
+      "attributes": [
+       {
+        "key": "tracepatrol.visibility",
+        "value": {
+         "stringValue": "blind_public"
+        }
+       }
+      ]
+     },
+     "logRecords": [
+      {
+       "timeUnixNano": "1700000000000005001",
+       "attributes": [
+        {
+         "key": "tracepatrol.step",
+         "value": {
+          "stringValue": "build"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "scope": {
+      "name": "legacy"
+     },
+     "logRecords": [
+      {
+       "timeUnixNano": "1700000000000005002",
+       "attributes": [
+        {
+         "key": "tracepatrol.step",
+         "value": {
+          "stringValue": "build"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

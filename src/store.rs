@@ -372,6 +372,19 @@ impl Writer {
             } else {
                 None
             };
+            // A span replayed under the same stable `id` (same row) with a divergent payload or a
+            // forbidden status transition is an idempotency conflict (typed on `/v1/trace`);
+            // span conflicts without an id stay generic.
+            let span_conflict = if existing_by_id.is_some() {
+                crate::error::IDEMPOTENCY_SPAN_ID_MISMATCH
+            } else {
+                "span payload mismatch"
+            };
+            let status_conflict = if existing_by_id.is_some() {
+                crate::error::IDEMPOTENCY_SPAN_ID_MISMATCH
+            } else {
+                "span status transition"
+            };
             match (existing_by_span, existing_by_id) {
                 (Some(span_row), Some(id_row)) if span_row.seq != id_row.seq => {
                     return Err(TraceError::Conflict(crate::error::IDEMPOTENCY_SPAN_ID_ROWS));
@@ -389,7 +402,7 @@ impl Writer {
                     let mut incoming_without_status = event.clone();
                     incoming_without_status.status = None;
                     if existing_without_status != incoming_without_status {
-                        return Err(TraceError::Conflict("span payload mismatch"));
+                        return Err(TraceError::Conflict(span_conflict));
                     }
                     if row.event.status == event.status {
                         summary.replayed += 1;
@@ -403,7 +416,7 @@ impl Writer {
                         )
                     );
                     if !allowed {
-                        return Err(TraceError::Conflict("span status transition"));
+                        return Err(TraceError::Conflict(status_conflict));
                     }
                     let status_text = event
                         .status

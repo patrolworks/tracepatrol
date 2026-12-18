@@ -8,8 +8,9 @@ endpoints. No SQLite schema change, new dependency or `unsafe` code is involved.
 
 An event is a **profile event** when it carries ANY of the Patrol-exclusive keys:
 `tracepatrol.profile`, `tracepatrol.visibility`, `tracepatrol.card_ref`, `tracepatrol.stage`
-(in `attributes`; an exclusive key at the top level, or on an OTLP resource, also marks the event
-and is a shape violation). A profile event must satisfy the closed shape below or it is
+(in `attributes`; an exclusive key at the top level, on an OTLP resource or on an OTLP
+instrumentation scope also marks the event and is a shape violation: every record under that
+resource/scope is rejected, even records without exclusive keys). A profile event must satisfy the closed shape below or it is
 **rejected** with one fixed reason and counted. It never falls back to the generic path and the
 reason/response never echoes an input value.
 
@@ -27,10 +28,10 @@ standalone R6.2 `tracepatrol.run_id` (an invalid standalone `run_id` is still a 
 | attr | `tracepatrol.project`, `tracepatrol.repository` | optional; must equal the event pair (pair must be in `allowed_pairs`) |
 | attr | `tracepatrol.issue`, `tracepatrol.pr` | optional JSON integers `1..=i64::MAX` |
 | attr | `tracepatrol.step` | optional R6.2 step enum |
-| attr | `tracepatrol.run_id` | optional, 32 lowercase hex |
+| attr | `tracepatrol.run_id` | **required**, 32 lowercase hex; after context resolution it may come from the event attributes or a valid context source (`X-Tracepatrol-Run-Id` on `/v1/trace`, OTLP resource attribute/header). Absent or invalid → `run_id_invalid` |
 | attr | `tracepatrol.token.type` | optional R6.2 token-type enum |
 | top | `schema`, `project`, `repository`, `kind` (`log` or `metric`), `event_time`, `id` | as `trace/1` |
-| top | `harness`, `actor`, `outcome` | optional public enums (on HTTP/OTLP the `tracepatrol.harness`/`actor` context attrs resolve to these; in CLI JSONL they must be top-level) |
+| top | `harness`, `actor`, `outcome` | optional public enums, validated on the raw value (type and exact domain). Inside the profile an unknown harness is rejected (no `other` fallback), from top level, attribute, OTLP resource or `X-Tracepatrol-Harness` header. On HTTP/OTLP the `tracepatrol.harness`/`actor` context attrs resolve to these; in CLI JSONL they must be top-level |
 | top (metric) | `metric_name`, `instrument`, `unit`, `value`, `flags` (0), `start_time_unix_nano` (0) | see Metrics |
 
 Anything else is rejected: `gen_ai.*`, sensitive keys, the raw card id `tracepatrol.card`,
@@ -53,9 +54,12 @@ Checks run in this order, so each event maps to exactly one reason:
 3. `attr_forbidden` (known but forbidden keys, any `gen_ai.*`, sensitive keys) / `attr_unknown`
 4. `card_ref_invalid`
 5. `stage_invalid`
-6. `run_id_invalid` (checked on the raw attributes, before context resolution would drop it)
-7. `shape_invalid` (top-level keys, kind, invalid shared values, exclusive key at top level/resource)
-8. `metric_invalid` (name, instrument, unit, temporality, flags, non-integer value)
+6. `run_id_invalid` (invalid value checked on the raw attributes and context sources before
+   resolution would drop it; absence checked after context resolution)
+7. `shape_invalid` (top-level keys, raw top-level enum type/domain, kind, invalid shared values,
+   invalid/unknown context source, exclusive key at top level/resource/scope)
+8. `metric_invalid` (name, instrument, unit, temporality, flags, non-integer value, or a profile
+   metric name missing from the receiver's exact `allowed_names`)
 
 Responses: `POST /v1/trace` returns 400 `{"code":3,"message":"invalid trace event"}` and the
 whole batch persists nothing (existing atomic contract); OTLP counts the record in
@@ -78,8 +82,8 @@ them as usage; retries do not produce extra points per attempt.
   are rejected as `metric_invalid`), `unit` must be present and exact, `value` must be a
   non-negative integer.
 - The receiver's `allowed_names` must contain the three exact names (no wildcard/prefix). A name
-  outside `allowed_names` is a permanent point rejection (never an empty success). Use
-  `GET /v1/preflight` to verify configuration.
+  outside `allowed_names` is a permanent point rejection (never an empty success), counted as
+  `metric_invalid`. Use `GET /v1/preflight` to verify configuration.
 - No per-attempt, per-candidate or blind metrics exist in the profile.
 
 ## Idempotency
@@ -87,8 +91,10 @@ them as usage; retries do not produce extra points per attempt.
 - `id` (1..=128 hex or canonical UUID) is scoped by `(project, repository, id)`. Identical replay
   returns 200 with `duplicates` (lost ack/retry is safe). The same id with a divergent canonical
   payload returns **400** with `{"code":3,"message":"idempotency conflict","error":{"code":"conflict"}}`
-  and the entire batch persists nothing (never 409, never duplicate). Other 400s carry no
-  `error` discriminator.
+  and the entire batch persists nothing (never 409, never duplicate). For spans this includes a
+  replay under the same `id` and span identity with a divergent payload or a forbidden status
+  transition; allowed monotone merges (`unset/unknown -> ok|error`) stay 200. Span conflicts
+  without `id`, repository-owner conflicts and all other 400s carry no `error` discriminator.
 - Batches are atomic: one conflicting line rejects the whole request. Emitters should send one
   event per request (or resend individually on 400) to attribute outcomes correctly.
 - Multiple metrics/logs derived from the same source record must use distinct ids (emitter
@@ -104,7 +110,9 @@ them as usage; retries do not produce extra points per attempt.
   `{"schema":"tracepatrol.capabilities/1","service":"tracepatrol","protocol":"trace/1","schema_version":1,"capabilities":["trace.ingest.http.ndjson","trace.query.export","flow.stage.v1","flow.card_ref.v1","patrol.profile.v1"]}`.
 - `GET /v1/preflight?project=<slug>&repository=<slug>` (Bearer token, loopback Host, no Origin):
   `{"ready":bool,"profile":"patrol.v1","capabilities":[...],"pair_allowed":bool,"metric_names_allowed":bool}`;
-  `ready = pair_allowed && metric_names_allowed`. Read-only: never touches the writer, store or
+  `ready = pair_allowed && metric_names_allowed`. It reports **configuration readiness only**:
+  a later ingest can still be refused (e.g. repository owner registry conflict, storage busy,
+  idempotency conflict). Read-only: never touches the writer, store or
   sequence. Missing/duplicate/unknown/percent-encoded/invalid query parameters or a request body
   → 400; 401 without valid token; 403 Host/Origin; shares the pre-auth queue limit (429).
 - `GET /v1/profile/counters` (loopback Host, no Origin, no auth; explicit exception to "every
@@ -118,3 +126,6 @@ them as usage; retries do not produce extra points per attempt.
   processing stops at the first invalid line, so one rejected request counts one reason.
   `accepted`/`duplicates` count committed events of `/v1/trace` and OTLP (all events, not only
   profile events); `conflict_400` counts typed idempotency conflicts on `/v1/trace`.
+
+The three new GET endpoints honor a lowered `max_response_bytes` (503 `Retry-After` when the
+fixed body would exceed it); `/healthz` and `/readyz` are unchanged and never capped.

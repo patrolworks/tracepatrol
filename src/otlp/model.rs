@@ -53,6 +53,9 @@ pub struct LogRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct LogsScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub records: Vec<Result<LogRecord, PermanentReject>>,
 }
 
@@ -88,6 +91,9 @@ pub struct SpanRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct TracesScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub spans: Vec<Result<SpanRecord, PermanentReject>>,
 }
 
@@ -141,6 +147,9 @@ pub struct Metric {
 
 #[derive(Clone, Debug, Default)]
 pub struct MetricsScope {
+    /// R6.3.1: the instrumentation scope carries a Patrol-exclusive attribute key; every record
+    /// under it is rejected (scope attributes are otherwise not propagated to records).
+    pub profile_key: bool,
     pub metrics: Vec<Metric>,
 }
 
@@ -606,6 +615,31 @@ fn normalize_one(
     })
 }
 
+/// Per resource/scope profile flags for OTLP records.
+#[derive(Clone, Copy)]
+struct ProfileScope {
+    /// Resource or instrumentation scope carries an exclusive key: reject every record.
+    reject_all: bool,
+    /// Raw resource `tracepatrol.harness`/`actor` have exact type/domain (no `other` mapping).
+    resource_context_exact: bool,
+}
+
+fn resource_context_exact(resource: Option<&Resource>) -> bool {
+    let Some(resource) = resource else {
+        return true;
+    };
+    let mut map = Map::new();
+    for attr in &resource.attributes {
+        if attr.key == "tracepatrol.harness" || attr.key == "tracepatrol.actor" {
+            if map.contains_key(&attr.key) {
+                return false;
+            }
+            map.insert(attr.key.clone(), attr_to_json(attr).unwrap_or(Value::Null));
+        }
+    }
+    profile::check_raw_context_values(&map).is_ok()
+}
+
 /// True when OTLP resource attributes carry a Patrol-exclusive key. Profile keys are only
 /// admitted on record/point attributes; a resource-level key rejects every record under it.
 fn resource_has_profile_key(resource: Option<&Resource>) -> bool {
@@ -621,17 +655,20 @@ fn resource_has_profile_key(resource: Option<&Resource>) -> bool {
 /// context values (so an invalid `run_id` on a profile record is counted, not silently dropped).
 fn profile_precheck(
     attrs: &[Attr],
-    resource_profile: bool,
+    scope: ProfileScope,
     context_layers: [&ContextLayer; 2],
 ) -> Result<(), ProfileReason> {
     let has_key = attrs
         .iter()
         .any(|attr| profile::is_exclusive_key(&attr.key));
-    if resource_profile {
+    if scope.reject_all {
         return Err(ProfileReason::ShapeInvalid);
     }
     if !has_key {
         return Ok(());
+    }
+    if !scope.resource_context_exact {
+        return Err(ProfileReason::ShapeInvalid);
     }
     let mut map = Map::new();
     for attr in attrs {
@@ -678,7 +715,12 @@ fn normalize_logs(
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
         let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for record in &scope.records {
                 had_records = true;
                 let record = match record {
@@ -728,7 +770,7 @@ fn normalize_logs(
                 }
                 if let Err(reason) = profile_precheck(
                     &record.attributes,
-                    resource_profile,
+                    profile_scope,
                     [&resource_context, header_context],
                 ) {
                     rejected += 1;
@@ -813,7 +855,12 @@ fn normalize_traces(
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
         let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for span in &scope.spans {
                 had_records = true;
                 let span = match span {
@@ -902,7 +949,7 @@ fn normalize_traces(
                 }
                 if let Err(reason) = profile_precheck(
                     &span.attributes,
-                    resource_profile,
+                    profile_scope,
                     [&resource_context, header_context],
                 ) {
                     rejected += 1;
@@ -947,12 +994,12 @@ fn normalize_metric_point(
     config: &AllowConfig,
     resource_context: &ContextLayer,
     header_context: &ContextLayer,
-    resource_profile: bool,
+    profile_scope: ProfileScope,
     profile_rejects: &mut Vec<ProfileReason>,
 ) -> Result<Option<Event>, NormalizeError> {
     if let Err(reason) = profile_precheck(
         &point.attributes,
-        resource_profile,
+        profile_scope,
         [resource_context, header_context],
     ) {
         profile_rejects.push(reason);
@@ -1039,7 +1086,12 @@ fn normalize_metrics(
             .unwrap_or_default();
         validate_resource_context(&resource_context, header_context)?;
         let resource_profile = resource_has_profile_key(resource.resource.as_ref());
+        let resource_exact = resource_context_exact(resource.resource.as_ref());
         for scope in &resource.scopes {
+            let profile_scope = ProfileScope {
+                reject_all: resource_profile || scope.profile_key,
+                resource_context_exact: resource_exact,
+            };
             for metric in &scope.metrics {
                 match &metric.data {
                     MetricData::Unsupported { point_count } => {
@@ -1070,7 +1122,7 @@ fn normalize_metrics(
                                 config,
                                 &resource_context,
                                 header_context,
-                                resource_profile,
+                                profile_scope,
                                 &mut profile_rejects,
                             )? {
                                 Some(event) => events.push(event),
@@ -1113,7 +1165,7 @@ fn normalize_metrics(
                                 config,
                                 &resource_context,
                                 header_context,
-                                resource_profile,
+                                profile_scope,
                                 &mut profile_rejects,
                             )? {
                                 Some(event) => events.push(event),

@@ -3,6 +3,7 @@ use thiserror::Error;
 pub const IDEMPOTENCY_ID_MISMATCH: &str = "id payload mismatch";
 pub const IDEMPOTENCY_ID_REUSED: &str = "id already used by another event";
 pub const IDEMPOTENCY_SPAN_ID_ROWS: &str = "span identity and id point to different rows";
+pub const IDEMPOTENCY_SPAN_ID_MISMATCH: &str = "span id payload mismatch";
 
 /// Sanitized error type: variants never carry raw input values, paths, secrets or SQL text.
 #[derive(Debug, Error)]
@@ -76,7 +77,10 @@ impl TraceError {
         match self {
             Self::Conflict(reason) => matches!(
                 *reason,
-                IDEMPOTENCY_ID_MISMATCH | IDEMPOTENCY_ID_REUSED | IDEMPOTENCY_SPAN_ID_ROWS
+                IDEMPOTENCY_ID_MISMATCH
+                    | IDEMPOTENCY_ID_REUSED
+                    | IDEMPOTENCY_SPAN_ID_ROWS
+                    | IDEMPOTENCY_SPAN_ID_MISMATCH
             ),
             Self::BatchLine { source, .. } => source.is_idempotency_conflict(),
             _ => false,

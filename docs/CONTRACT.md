@@ -286,8 +286,11 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   presence of any of them makes the event a closed profile event: missing/invalid values,
   `blind_public`, unknown profile, forbidden/unknown attributes or extra top-level keys reject the
   event with a fixed reason (never the generic path, never an echo). Normalization is the same for
-  JSONL (CLI), `POST /v1/trace` and OTLP (record/point attributes; raw attributes are validated
-  before context resolution).
+  JSONL (CLI), `POST /v1/trace` and OTLP (record/point attributes; raw attributes, raw top-level
+  enums and context sources are validated before context resolution; an exclusive key on an OTLP
+  resource or instrumentation scope rejects every record under it). `tracepatrol.run_id` is
+  required in the profile (event attribute or a valid context source); unknown harness values
+  are rejected inside the profile (no `other` fallback).
 - **Compatibility:** schema version/checksum unchanged; events without the new keys keep
   byte-identical canonical hash and export (golden fixtures from base `b5c86e2`); standalone R6.2
   `run_id` unchanged. Keys dropped under R6.2 are not reclassified or recovered: a replay of the
@@ -297,10 +300,11 @@ decimal with no trailing zeros; `-0` normalizes to `0`.
   `patrol.execution.count` (`1`); exact `allowed_names` (no wildcard); temporality prohibited;
   denominator one card; never summed as usage.
 - **Typed idempotency conflict on `/v1/trace`:** same `(project, repository, id)` with divergent
-  canonical payload (or an id already bound to another row) → 400, zero persistence for the whole
+  canonical payload (or an id already bound to another row, or a span replayed under the same id
+  with a divergent payload/forbidden status transition) → 400, zero persistence for the whole
   batch, body `{"code":3,"message":"idempotency conflict","error":{"code":"conflict"}}` (fixed;
   no id/payload/secret). All other 400/413/415/429/503 keep the previous generic bodies; OTLP
   error bodies are unchanged.
 - **Endpoints:** `GET /capabilities` (static, loopback Host, no auth), `GET /v1/preflight`
-  (Bearer, read-only, fixed keys), `GET /v1/profile/counters` (static schema, loopback Host, no
+  (Bearer, read-only, fixed keys; configuration readiness only), `GET /v1/profile/counters` (static schema, loopback Host, no
   auth, counts only). `GET /healthz`/`/readyz` unchanged byte for byte.

@@ -121,7 +121,10 @@ fn p02_metric_gauges_exact_names_units_no_temporality() {
         .insert("patrol.card.duration_ms".to_string());
     let rejected =
         normalize_value(lines[1].clone(), &without, IngestMode::Common, Some(PAIR)).unwrap_err();
-    assert!(matches!(rejected, TraceError::Rejected(_)), "{rejected:?}");
+    assert_eq!(
+        rejected.profile_reason(),
+        Some(ProfileReason::MetricInvalid)
+    );
     // No wildcard: a prefix entry never admits a profile metric.
     let mut wildcard = allow(false);
     wildcard.allowed_names.insert("patrol.*".to_string());
@@ -261,6 +264,10 @@ struct Running {
 
 impl Running {
     async fn start(with_patrol_metrics: bool) -> Self {
+        Self::start_with(with_patrol_metrics, DEFAULT_LIMITS).await
+    }
+
+    async fn start_with(with_patrol_metrics: bool, limits: tracepatrol::otlp::Limits) -> Self {
         let dir = TestDir::new("profile-http");
         let state = dir.state_dir();
         create_state_dir(&state);
@@ -269,7 +276,7 @@ impl Running {
             allow(with_patrol_metrics),
             TOKEN.as_bytes().to_vec(),
             Some((PAIR.0.to_string(), PAIR.1.to_string())),
-            DEFAULT_LIMITS,
+            limits,
             BIND.to_string(),
         );
         let listener = tokio::net::TcpListener::bind((BIND, 0)).await.unwrap();
@@ -542,6 +549,7 @@ async fn p11_previously_dropped_key_replay_conflicts_not_enriched() {
     let mut enriched = raw[0].clone();
     enriched["attributes"]["tracepatrol.profile"] = json!("patrol.v1");
     enriched["attributes"]["tracepatrol.visibility"] = json!("public");
+    enriched["attributes"]["tracepatrol.run_id"] = json!("00112233445566778899aabbccddeeff");
     let conflict = post_trace(&running, &ndjson(&[enriched]), &[]).await;
     assert_eq!(conflict.status, 400);
     assert_eq!(conflict.json()["error"]["code"], "conflict");
@@ -600,11 +608,54 @@ async fn p13_invalid_run_id_counted_before_context_and_header_card_forbidden() {
     )
     .await;
     assert_eq!(header_run.status, 400);
-    let counters = counters(&running).await;
-    assert_eq!(counters["run_id_invalid"], 2);
-    assert_eq!(counters["attr_forbidden"], 1);
+    let snapshot = counters(&running).await;
+    assert_eq!(snapshot["run_id_invalid"], 2);
+    assert_eq!(snapshot["attr_forbidden"], 1);
     assert_eq!(running.rows(), 0);
-    // Legacy run_id standalone still accepted on the generic path over HTTP.
+    // run_id is required but may come from a valid header context source.
+    let mut no_run = fixture_lines("log_public.jsonl")[0].clone();
+    no_run["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tracepatrol.run_id");
+    let missing = post_trace(&running, &ndjson(&[no_run.clone()]), &[]).await;
+    assert_eq!(missing.status, 400);
+    assert_eq!(counters(&running).await["run_id_invalid"], 3);
+    let via_header = post_trace(
+        &running,
+        &ndjson(&[no_run]),
+        &[("X-Tracepatrol-Run-Id", "ffeeddccbbaa99887766554433221100")],
+    )
+    .await;
+    assert_eq!(via_header.status, 200, "{}", via_header.text());
+    // Unknown header harness is never mapped to `other` for a profile event.
+    let mut other = fixture_lines("log_public.jsonl")[0].clone();
+    other["id"] = json!("dd00000000000000000000000000000d");
+    other.as_object_mut().unwrap().remove("harness");
+    let unknown = post_trace(
+        &running,
+        &ndjson(&[other.clone()]),
+        &[("X-Tracepatrol-Harness", "mystery")],
+    )
+    .await;
+    assert_eq!(unknown.status, 400);
+    let known = post_trace(
+        &running,
+        &ndjson(&[other]),
+        &[("X-Tracepatrol-Harness", "codex")],
+    )
+    .await;
+    assert_eq!(known.status, 200, "{}", known.text());
+    let bad_actor = post_trace(
+        &running,
+        &ndjson(&fixture_lines("replay_identical.jsonl")),
+        &[("X-Tracepatrol-Actor", "robot")],
+    )
+    .await;
+    assert_eq!(bad_actor.status, 400);
+    assert_eq!(counters(&running).await["shape_invalid"], 2);
+    assert_eq!(running.rows(), 2);
+    // Legacy run_id standalone (and unknown legacy header harness) still accepted generically.
     let legacy = ndjson(&fixture_lines("legacy_events.jsonl")[1..2]);
     assert_eq!(post_trace(&running, &legacy, &[]).await.status, 200);
 }
@@ -619,7 +670,7 @@ async fn p14_otlp_profile_normalization_and_counters() {
     )
     .await;
     assert_eq!(logs.status, 200, "{}", logs.text());
-    assert_eq!(logs.json()["partialSuccess"]["rejectedLogRecords"], "3");
+    assert_eq!(logs.json()["partialSuccess"]["rejectedLogRecords"], "4");
     let metrics = post_otlp(
         &running,
         "/v1/metrics",
@@ -646,6 +697,10 @@ async fn p14_otlp_profile_normalization_and_counters() {
     assert_eq!(counters["run_id_invalid"], 1);
     assert_eq!(counters["visibility_blind"], 1);
     assert_eq!(counters["metric_invalid"], 1);
+    assert_eq!(
+        counters["shape_invalid"], 1,
+        "invalid record actor not silently dropped"
+    );
     assert_eq!(counters["accepted"], 2);
     // A profile key on the OTLP resource is not part of the shape: records are rejected.
     let mut doc: Value = serde_json::from_str(&fixture_text("otlp_logs.json")).unwrap();
@@ -825,4 +880,264 @@ async fn p17_counters_fixed_schema_no_values() {
     assert_eq!(body.as_object().unwrap().len(), 2);
     let text = reply.text();
     assert!(!text.contains(&canary) && !text.contains(TOKEN) && !text.contains("patrolworks"));
+}
+
+// ---------------------------------------------------------------- r2 probes (codex r1 B1-B4)
+
+fn otlp_scope_proto(scope_key: Option<(&str, &str)>, records: usize) -> Vec<u8> {
+    use prost::Message;
+    use tracepatrol::otlp::generated::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
+    use tracepatrol::otlp::generated::opentelemetry::proto::common::v1::{
+        any_value, AnyValue, InstrumentationScope, KeyValue,
+    };
+    use tracepatrol::otlp::generated::opentelemetry::proto::logs::v1::{
+        LogRecord, ResourceLogs, ScopeLogs,
+    };
+    use tracepatrol::otlp::generated::opentelemetry::proto::resource::v1::Resource;
+    let kv = |key: &str, value: &str| KeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_string())),
+        }),
+        key_strindex: 0,
+    };
+    let record = |n: u64| LogRecord {
+        time_unix_nano: 1_700_000_000_000_006_000 + n,
+        attributes: vec![kv("tracepatrol.step", "build")],
+        ..Default::default()
+    };
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![
+                    kv("tracepatrol.project", "patrolworks"),
+                    kv("tracepatrol.repository", "tracepatrol"),
+                ],
+                ..Default::default()
+            }),
+            scope_logs: vec![
+                ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "synthetic".into(),
+                        attributes: scope_key
+                            .map(|(key, value)| vec![kv(key, value)])
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    }),
+                    log_records: (0..records as u64).map(record).collect(),
+                    ..Default::default()
+                },
+                ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "legacy".into(),
+                        ..Default::default()
+                    }),
+                    log_records: vec![record(100)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+#[tokio::test]
+async fn p18_otlp_scope_exclusive_key_rejects_records_json_and_protobuf() {
+    let running = Running::start(true).await;
+    // JSON: blind key on the instrumentation scope; the record itself has no exclusive key.
+    let reply = post_otlp(
+        &running,
+        "/v1/logs",
+        fixture_text("otlp_scope_blind.json").as_bytes(),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["partialSuccess"]["rejectedLogRecords"], "1");
+    assert_eq!(running.rows(), 1, "only the legacy-scope record is stored");
+    // Protobuf: same bypass attempt, 2 records under the flagged scope.
+    let body = otlp_scope_proto(Some(("tracepatrol.visibility", "blind_public")), 2);
+    let proto = send(
+        running.addr,
+        request(
+            running.addr,
+            "POST",
+            "/v1/logs",
+            Some(TOKEN),
+            &[("Content-Type", "application/x-protobuf")],
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(proto.status, 200);
+    assert_eq!(running.rows(), 2);
+    // Control: a scope without exclusive keys keeps the legacy path intact.
+    let control = otlp_scope_proto(None, 2);
+    let control_reply = send(
+        running.addr,
+        request(
+            running.addr,
+            "POST",
+            "/v1/logs",
+            Some(TOKEN),
+            &[("Content-Type", "application/x-protobuf")],
+            &control,
+        ),
+    )
+    .await;
+    assert_eq!(control_reply.status, 200);
+    assert_eq!(running.rows(), 5);
+    assert_eq!(counters(&running).await["shape_invalid"], 3);
+}
+
+#[tokio::test]
+async fn p19_otlp_resource_and_header_harness_exact_for_profile() {
+    let running = Running::start(true).await;
+    let mut doc: Value = serde_json::from_str(&fixture_text("otlp_logs.json")).unwrap();
+    for attr in doc["resourceLogs"][0]["resource"]["attributes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if attr["key"] == "tracepatrol.harness" {
+            attr["value"] = json!({"stringValue": "mystery"});
+        }
+    }
+    let reply = post_otlp(&running, "/v1/logs", doc.to_string().as_bytes()).await;
+    assert_eq!(reply.status, 400, "every profile record rejected");
+    assert_eq!(running.rows(), 0);
+    // Header harness/actor checks use a resource WITHOUT harness (no resource/header conflict).
+    let mut no_harness: Value = serde_json::from_str(&fixture_text("otlp_logs.json")).unwrap();
+    no_harness["resourceLogs"][0]["resource"]["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|attr| attr["key"] != "tracepatrol.harness");
+    for (name, value) in [
+        ("X-Tracepatrol-Harness", "mystery"),
+        ("X-Tracepatrol-Actor", "robot"),
+    ] {
+        let header = send(
+            running.addr,
+            request(
+                running.addr,
+                "POST",
+                "/v1/logs",
+                Some(TOKEN),
+                &[("Content-Type", "application/json"), (name, value)],
+                no_harness.to_string().as_bytes(),
+            ),
+        )
+        .await;
+        assert_eq!(header.status, 400, "{name}: {}", header.text());
+        assert_eq!(running.rows(), 0);
+    }
+    // OTLP resource run_id is an accepted source for the required run_id.
+    let ok = post_otlp(
+        &running,
+        "/v1/logs",
+        fixture_text("otlp_logs.json").as_bytes(),
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    let rows = Reader::open(&running.state)
+        .unwrap()
+        .query(0, None, &Filters::default(), 10, None)
+        .unwrap();
+    assert_eq!(
+        rows[0].event.attributes["tracepatrol.run_id"],
+        json!("00112233445566778899aabbccddeeff")
+    );
+}
+
+fn span(id: Option<&str>, duration: u64, status: Option<&str>) -> Value {
+    let mut value = json!({
+        "schema": "trace/1", "project": "patrolworks", "repository": "tracepatrol",
+        "kind": "span", "event_time": 1_700_000_000_000_007_000u64,
+        "trace_id": "0123456789abcdef0123456789abcdef", "span_id": "0123456789abcdef",
+        "duration_ms": duration
+    });
+    if let Some(id) = id {
+        value["id"] = json!(id);
+    }
+    if let Some(status) = status {
+        value["status"] = json!(status);
+    }
+    value
+}
+
+#[tokio::test]
+async fn p20_span_same_id_divergent_typed_conflict_merge_preserved() {
+    let running = Running::start(true).await;
+    let id = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    assert_eq!(
+        post_trace(&running, &ndjson(&[span(Some(id), 10, None)]), &[])
+            .await
+            .status,
+        200
+    );
+    // Identical replay -> duplicate.
+    assert_eq!(
+        post_trace(&running, &ndjson(&[span(Some(id), 10, None)]), &[])
+            .await
+            .json(),
+        json!({"accepted": 0, "duplicates": 1})
+    );
+    // Allowed monotone merge (unset -> ok) under the same id stays accepted.
+    assert_eq!(
+        post_trace(&running, &ndjson(&[span(Some(id), 10, Some("ok"))]), &[])
+            .await
+            .json(),
+        json!({"accepted": 1, "duplicates": 0})
+    );
+    let seq = running.next_seq();
+    // Same id + same span identity, divergent duration -> typed conflict, zero effect.
+    let divergent = post_trace(&running, &ndjson(&[span(Some(id), 11, Some("ok"))]), &[]).await;
+    assert_eq!(divergent.status, 400);
+    assert_eq!(divergent.json()["error"]["code"], "conflict");
+    assert!(!divergent.text().contains(id));
+    // Forbidden status transition under the same id -> typed conflict.
+    let regress = post_trace(&running, &ndjson(&[span(Some(id), 10, Some("error"))]), &[]).await;
+    assert_eq!(regress.json()["error"]["code"], "conflict");
+    // Atomic batch: fresh log + span conflict -> nothing persisted.
+    let fresh = fixture_lines("log_public.jsonl");
+    let batch = post_trace(
+        &running,
+        &ndjson(&[fresh[0].clone(), span(Some(id), 12, Some("ok"))]),
+        &[],
+    )
+    .await;
+    assert_eq!(batch.json()["error"]["code"], "conflict");
+    assert_eq!(running.next_seq(), seq);
+    assert_eq!(running.rows(), 1);
+    // Span conflict WITHOUT id stays generic (no discriminator).
+    let no_id = post_trace(&running, &ndjson(&[span(None, 99, Some("ok"))]), &[]).await;
+    assert_eq!(no_id.status, 400);
+    assert!(no_id.json().get("error").is_none());
+    assert_eq!(counters(&running).await["conflict_400"], 3);
+}
+
+#[tokio::test]
+async fn p21_new_gets_honor_lowered_response_cap_health_unchanged() {
+    let mut limits = DEFAULT_LIMITS;
+    limits.max_response_bytes = 64;
+    let running = Running::start_with(true, limits).await;
+    assert_eq!(get(&running, "/capabilities", None, &[]).await.status, 503);
+    assert_eq!(
+        get(&running, "/v1/profile/counters", None, &[])
+            .await
+            .status,
+        503
+    );
+    let preflight = get(
+        &running,
+        "/v1/preflight?project=patrolworks&repository=tracepatrol",
+        Some(TOKEN),
+        &[],
+    )
+    .await;
+    assert_eq!(preflight.status, 503);
+    let health = get(&running, "/healthz", None, &[]).await;
+    assert_eq!(
+        (health.status, health.body.as_slice()),
+        (200, &b"{\"status\":\"ok\"}"[..])
+    );
 }

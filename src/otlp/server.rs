@@ -683,6 +683,19 @@ fn parse_context_headers(headers: &HeaderMap) -> ContextLayer {
     layer
 }
 
+/// R6.3.1: a profile event must not get a harness mapped from an unknown header value to
+/// `other`; true when `X-Tracepatrol-Harness` is absent or exactly one known enum value.
+fn header_harness_exact(headers: &HeaderMap) -> bool {
+    let values: Vec<&HeaderValue> = headers.get_all("x-tracepatrol-harness").iter().collect();
+    match values.as_slice() {
+        [] => true,
+        [value] => value
+            .to_str()
+            .is_ok_and(crate::profile::valid_harness_exact),
+        _ => false,
+    }
+}
+
 fn parse_header_pair(
     headers: &HeaderMap,
     allow: &AllowConfig,
@@ -855,6 +868,7 @@ async fn handle_trace_ndjson(
     inner: Arc<Inner>,
     payload: &[u8],
     header_context: &ContextLayer,
+    header_exact: bool,
     deadline: Instant,
 ) -> Result<Response<Full<Bytes>>, HttpError> {
     let text = std::str::from_utf8(payload)
@@ -889,6 +903,11 @@ async fn handle_trace_ndjson(
             if profile::is_profile_event(obj) {
                 if let Err(reason) = profile::check_raw(obj, false, true)
                     .and_then(|()| profile::check_context_layers([header_context]))
+                    .and(if header_exact {
+                        Ok(())
+                    } else {
+                        Err(profile::ProfileReason::ShapeInvalid)
+                    })
                 {
                     inner.counters.record(reason);
                     return Err(bad_request(MediaType::Json, "invalid trace event"));
@@ -1062,6 +1081,16 @@ async fn handle_inner(
             // Sanitized fixed-key counters (counts only; no values/config/token).
             _ => Bytes::from(inner.counters.to_json().to_string()),
         };
+        // healthz/readyz stay byte/behavior identical (never capped); new GETs honor the cap.
+        if !matches!(path, "/healthz" | "/readyz") && text.len() > inner.limits.max_response_bytes {
+            return Err(HttpError::new(
+                media_hint,
+                StatusCode::SERVICE_UNAVAILABLE,
+                8,
+                "response too large",
+            )
+            .retry());
+        }
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
@@ -1195,6 +1224,7 @@ async fn handle_inner(
         )
     };
     let header_context = parse_context_headers(&headers);
+    let header_exact = header_harness_exact(&headers);
 
     let reserved = content_length.unwrap_or(inner.limits.max_wire_bytes);
     let mut guard = BudgetGuard::new(Arc::clone(&inner.budget), reserved).ok_or_else(|| {
@@ -1281,7 +1311,14 @@ async fn handle_inner(
     };
 
     if trace_endpoint {
-        return handle_trace_ndjson(Arc::clone(&inner), &payload, &header_context, deadline).await;
+        return handle_trace_ndjson(
+            Arc::clone(&inner),
+            &payload,
+            &header_context,
+            header_exact,
+            deadline,
+        )
+        .await;
     }
     let signal = signal.ok_or_else(|| bad_request(media, "invalid request"))?;
     let request = match media {
@@ -1291,7 +1328,7 @@ async fn handle_inner(
     .map_err(|_| bad_request(media, "invalid OTLP payload"))?;
     validate_request_limits(&request, &inner.limits)
         .map_err(|_| bad_request(media, "request limit exceeded"))?;
-    let batch = normalize_request(
+    let mut batch = normalize_request(
         request,
         &inner.allow,
         header_pair.as_ref().and_then(|pair| pair.as_ref()),
@@ -1299,6 +1336,19 @@ async fn handle_inner(
         &header_context,
     )
     .map_err(|_| bad_request(media, "invalid identification or record"))?;
+    if !header_exact {
+        // Unknown header harness would be mapped to `other`: not allowed for profile records.
+        let before = batch.events.len();
+        batch
+            .events
+            .retain(|event| !event.attributes.contains_key(crate::profile::KEY_PROFILE));
+        let removed = before - batch.events.len();
+        batch.rejected += removed as u64;
+        batch.profile_rejects.extend(std::iter::repeat_n(
+            profile::ProfileReason::ShapeInvalid,
+            removed,
+        ));
+    }
     for reason in &batch.profile_rejects {
         inner.counters.record(*reason);
     }
@@ -1447,6 +1497,15 @@ async fn handle_preflight(
         "metric_names_allowed": metric_names_allowed,
     })
     .to_string();
+    if body.len() > inner.limits.max_response_bytes {
+        return Err(HttpError::new(
+            media,
+            StatusCode::SERVICE_UNAVAILABLE,
+            8,
+            "response too large",
+        )
+        .retry());
+    }
     Ok(success_response(media, body.into_bytes()))
 }
 

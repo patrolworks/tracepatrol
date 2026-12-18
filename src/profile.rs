@@ -177,6 +177,29 @@ pub fn valid_card_ref(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
+/// Exact harness enum (no `other` fallback for unknown values inside the profile).
+pub fn valid_harness_exact(text: &str) -> bool {
+    crate::correlation::HARNESSES.contains(&text)
+}
+
+const OUTCOMES: &[&str] = &["ok", "error", "cancelled", "unknown"];
+
+/// Profile check of raw OTLP resource context attributes (`tracepatrol.harness`/`actor`):
+/// exact type/domain, no silent `other` mapping or drop.
+pub fn check_raw_context_values(attrs: &Map<String, Value>) -> Result<(), ProfileReason> {
+    for (key, value) in attrs {
+        let ok = match key.as_str() {
+            "tracepatrol.harness" => value.as_str().is_some_and(valid_harness_exact),
+            "tracepatrol.actor" => value.as_str().is_some_and(valid_actor),
+            _ => true,
+        };
+        if !ok {
+            return Err(ProfileReason::ShapeInvalid);
+        }
+    }
+    Ok(())
+}
+
 pub fn valid_stage(text: &str) -> bool {
     STAGES.contains(&text)
 }
@@ -314,9 +337,7 @@ pub fn check_attrs(
             "tracepatrol.step" => value.as_str().is_some_and(valid_step),
             "tracepatrol.token.type" => value.as_str().is_some_and(valid_token_type),
             "tracepatrol.actor" => value.as_str().is_some_and(valid_actor),
-            "tracepatrol.harness" => value
-                .as_str()
-                .is_some_and(|text| crate::correlation::map_harness(text).is_some()),
+            "tracepatrol.harness" => value.as_str().is_some_and(valid_harness_exact),
             _ => true,
         };
         if !ok {
@@ -358,6 +379,24 @@ pub fn check_top_level(obj: &Map<String, Value>, allow_store: bool) -> Result<()
         Some("metric") => true,
         _ => return Err(ProfileReason::ShapeInvalid),
     };
+    // Top-level public enums are validated on the RAW value (type and exact domain) before any
+    // context resolution could drop them or map an unknown harness to `other`.
+    let top_ok = obj
+        .get("harness")
+        .is_none_or(|value| value.as_str().is_some_and(valid_harness_exact))
+        && obj
+            .get("actor")
+            .is_none_or(|value| value.as_str().is_some_and(valid_actor))
+        && obj
+            .get("outcome")
+            .is_none_or(|value| value.as_str().is_some_and(|text| OUTCOMES.contains(&text)))
+        && obj.get("id").is_none_or(Value::is_string)
+        && obj
+            .get("event_time")
+            .is_some_and(|value| value.as_u64().is_some());
+    if !top_ok {
+        return Err(ProfileReason::ShapeInvalid);
+    }
     for key in obj.keys() {
         let allowed = PROFILE_TOP_LEVEL.contains(&key.as_str())
             || (is_metric && PROFILE_METRIC_TOP_LEVEL.contains(&key.as_str()))
@@ -401,6 +440,16 @@ pub fn check_top_level(obj: &Map<String, Value>, allow_store: bool) -> Result<()
 pub fn check_normalized(event: &Event, raw_attr_count: usize) -> Result<(), ProfileReason> {
     if event.attributes.len() != raw_attr_count {
         return Err(ProfileReason::ShapeInvalid);
+    }
+    // `run_id` is required (Rev.3 §3) once context is resolved: it may come from the event
+    // attributes or a valid context source (header on `/v1/trace`, OTLP resource/header).
+    if !event
+        .attributes
+        .get("tracepatrol.run_id")
+        .and_then(Value::as_str)
+        .is_some_and(valid_run_id)
+    {
+        return Err(ProfileReason::RunIdInvalid);
     }
     match event.kind {
         Kind::Log => Ok(()),

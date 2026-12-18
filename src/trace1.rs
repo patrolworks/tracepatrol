@@ -1082,6 +1082,13 @@ pub fn normalize_value(
             .and_then(Value::as_str)
             .ok_or(TraceError::Rejected("metric_name required"))?;
         if !config.is_allowed_name(name_text) || !is_safe_admitted_value(name_text) {
+            if profile_attr_count.is_some() {
+                // Profile metric not configured in the exact `allowed_names`: still a permanent
+                // point rejection, counted as `metric_invalid`.
+                return Err(TraceError::Profile(
+                    crate::profile::ProfileReason::MetricInvalid,
+                ));
+            }
             return Err(TraceError::Rejected("metric_name not allowed"));
         }
         metric_name = Some(name_text.to_string());
